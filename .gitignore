@@ -1,0 +1,22 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+build/
+dist/
+*.egg-info/
+
+# Keep media and generated working data out of the public repository.
+data/raw/*
+data/clips/*
+data/proxies/*
+data/candidates/*
+data/rankings/*
+!data/raw/.gitkeep
+!data/clips/.gitkeep
+!data/proxies/.gitkeep
+!data/candidates/.gitkeep
+!data/rankings/.gitkeep
+*.sqlite
+*.sqlite3

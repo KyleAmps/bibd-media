@@ -1,0 +1,40 @@
+project:
+  name: bibd-media
+  media_types:
+    - video
+    - audio
+  clip_duration_seconds: 15
+  workspace: ./data
+
+design:
+  treatments: 7
+  block_size: 3
+  lambda: 1
+  support:
+    type: projective_plane
+    order: 2
+  ordering:
+    mode: cyclic
+    include_reversal: false
+  review_budget: 63
+  max_candidates_fraction_of_budget: 0.3333333333
+
+render:
+  lazy: true
+  keep_after_judging: false
+  workers: 1
+  ffmpeg_threads: 2
+  minimum_free_ram_mb: 1500
+  minimum_free_disk_gb: 10
+  video:
+    width: 640
+    height: 360
+    video_codec: libx264
+    audio_codec: aac
+  audio:
+    sample_rate: 16000
+    channels: 1
+
+ranking:
+  primary: bradley_terry
+  secondary: elo
