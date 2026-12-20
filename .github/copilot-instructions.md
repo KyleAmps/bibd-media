@@ -192,9 +192,14 @@ bibd-media/
 │   ├── bibd.py
 │   ├── ordering.py
 │   ├── design.py
+│   ├── segments.py
+│   ├── tempo.py
+│   ├── planning.py
 │   ├── render.py
+│   ├── virtual_render.py
 │   ├── compare.py
 │   ├── rating.py
+│   ├── gui.py
 │   └── memory.py
 ├── tests/
 └── pyproject.toml
@@ -204,9 +209,14 @@ bibd-media/
 streaming pipes; `catalog.py` manages SQLite; `bibd.py` validates parameters,
 constructs projective planes, and imports JSON blocks; `ordering.py` generates
 position groups and coverage reports; `design.py` builds candidates lazily;
-`render.py` renders proxies; `compare.py` handles blind A/B, ties, and resume;
-`rating.py` provides Bradley-Terry MLE + bootstrap CI and Elo; `memory.py`
-implements RAM/disk guards and peak RSS reporting.
+`segments.py` calculates bounded virtual beat-grid windows; `tempo.py`
+estimates BPM from a streaming audio envelope; `planning.py` builds persisted
+virtual-segment designs and comparison schedules; `render.py` renders proxies;
+`virtual_render.py` encodes selected virtual segments and A/B comparisons on
+demand; `compare.py` handles blind A/B, ties, and resume; `rating.py` provides
+Bradley-Terry MLE + bootstrap CI and Elo; `gui.py` provides the planning-first
+desktop workflow; `memory.py` implements RAM/disk guards and peak RSS
+reporting.
 
 Deliverables: runnable CLI, pytest suite with synthetic FFmpeg fixtures,
 project workbook `docs/bibd_media_project_plan.xlsx`, README documenting the
@@ -224,3 +234,32 @@ math, memory strategy, and ordering caveat.
 - Shot-sequence ordering and factorial permutation growth.
 
 Do not invent URLs; record `Reference only` if a link is not verified.
+
+## 13. Later user-directed planning workflow
+
+The GUI's active workflow is planning-first and overrides the original
+automatic full-pilot sequence:
+
+1. Probe the user-selected media folder and identify one project BPM. If no BPM
+   is supplied, attempt detection on at most the first three eligible
+   audio-bearing files. Treat detection as advisory, reject weak periodicity,
+   show the source and alternatives, and require explicit user confirmation.
+   If detection fails, require manual BPM entry.
+2. Derive a bounded beat grid from BPM, an allowed subdivision
+   (`1`, `2`, `4`, or `8` per beat), and 1–64 grid units per segment. Report
+   segment duration and per-source available/selected window counts.
+3. Generate and show the validated support design and proposed comparison
+   schedule from virtual segments before encoding media. Store only the `v`
+   treatment windows needed for the plan; do not eagerly cut the whole source
+   library.
+4. Render only the two sequences for a user-selected comparison row. Keep A/B
+   anonymous, support playback, and persist Good/Bad/Tie as `a`, `b`, or `tie`
+   in SQLite. Do not automatically start comparisons or compute rankings in
+   this GUI workflow. Ranking remains an explicit separate task.
+5. Continue measuring and reporting ordered-pair coverage independently.
+   One project BPM is assumed for all selected sources; note half/double-tempo
+   ambiguity and request user confirmation.
+
+This workflow change and its rationale must also be recorded in
+`docs/DECISIONS.md`. Update documentation and focused tests with behavior
+changes; do not claim validation until commands were run.

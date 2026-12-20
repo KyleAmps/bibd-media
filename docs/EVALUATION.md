@@ -2,14 +2,27 @@
 
 ## Current validation status
 
-The latest local run of the 55-test Python 3.12 suite reported **52 passed,
-3 skipped** because FFmpeg and ffprobe were not available on PATH. An earlier
-full run with temporary FFmpeg 9.1 reported **49 passed** before the GUI and
-its additional tests were added. The suite covers BIBD
+On the beat-grid feature branch, the latest full Python test run reported
+**62 passed, 3 skipped**. The skips are FFmpeg-dependent tests; FFmpeg and
+ffprobe are not available on PATH in this environment. New focused tests cover
+bounded beat-grid settings and deterministic virtual selection, BPM estimation
+and fallback, persisted virtual BIBD plans/comparison outcomes, selected-pair
+lazy rendering (with FFmpeg mocked), and comparison labels.
+
+The prior base-branch run of the 55-test Python 3.12 suite reported
+**52 passed, 3 skipped** because FFmpeg and ffprobe were unavailable. An
+earlier full run with temporary FFmpeg 9.1 reported **49 passed** before the
+GUI and its additional tests were added. The suite covers BIBD
 parameter/block checks, projective planes PG(2,2) through PG(2,5), all ordering
 modes, candidate budget checks, catalog persistence, resumable pair
 scheduling, tie handling, Bradley-Terry, Elo, resource guards, and an
 end-to-end design/rank CLI flow.
+
+The current branch's successful tests validate the planning and persistence
+logic, not a real FFmpeg encode. GUI rendering and playback against the
+project's actual media still require FFmpeg/ffprobe on PATH and a desktop
+smoke test. The earlier real-WAV results below belong to the original
+eager-cut pilot, not this new beat-grid workflow.
 
 The FFmpeg fixture tests generate synthetic audio and mixed-stream video,
 probe metadata, decode bounded frames/PCM, cut normalized clips (including

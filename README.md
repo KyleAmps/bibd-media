@@ -6,12 +6,13 @@ proxies, blind pairwise reviews, and Bradley-Terry/Elo ratings.
 
 ## Status
 
-The implementation includes the parameter/block validator, PG(2,q) support
-designs for q = 2, 3, 4, 5, all five ordering modes, SQLite catalog, clip and
-proxy pipeline, review scheduler/resume flow, ratings, CLI, tests, and workbook.
-The latest local run passed 52 tests; 3 FFmpeg-dependent tests were skipped
-because `ffmpeg` and `ffprobe` are currently unavailable on PATH. Automated synthetic media tests validate the FFmpeg path. Install FFmpeg and put both `ffmpeg` and `ffprobe` on PATH for normal
-use.
+The project has a CLI for the full media pipeline and a user-directed
+beat-grid planning GUI. The GUI plans virtual beat-aligned segments and the
+BIBD before encoding media, then renders only a selected comparison. It stores
+review outcomes in SQLite but does not calculate rankings automatically.
+Focused tests for planning, persistence, BPM fallback, and lazy pair rendering
+pass; real FFmpeg rendering and GUI playback still require validation on a
+machine with FFmpeg/ffprobe on PATH. Install both tools for media operations.
 
 ## Factor the factorial
 
@@ -114,25 +115,40 @@ After installation, launch the offline Tkinter interface from PowerShell:
 .\.venv\Scripts\bibd-media-gui.exe
 ```
 
-Choose a folder and select **audio** or **video**, then use **Run full pilot**.
-The GUI runs ingest, clip creation, the configured Fano design, blind A/B
-reviews, Bradley-Terry/Elo ranking, and renders the top-ranked sequence. It
-limits cutting and treatment selection to the chosen folder, even when the
-catalog contains media from previous runs.
-It shows an approximate remaining time; review time initially assumes 90 seconds
-per comparison and adjusts to your pace. Use **Play A** / **Play B** in each
-review and select a preference, tie, or **Skip / pause**. A paused session ID
-is retained in the window and can be resumed later with **Resume and rank**.
+Enter or browse to a directory of project media, choose audio/video, and select
+**Analyze and detect BPM**. If BPM was left blank, the program tries up to the
+first three eligible files with audio streams. It shows the source, estimate,
+periodicity score, and alternative peaks; detection is only a suggestion and
+must be confirmed or edited. If no reliable estimate is found, enter BPM
+manually. Then choose subdivisions per beat, grid units per segment, a
+projective-plane order, and cyclic or dihedral ordering, and select **Confirm
+BPM and build preview**.
 
-The GUI opens the generated clip folder (`data\clips`) or the ranked proxy
-folder (`data\proxies\ranked-<session-id>`); **Play ranked sequence** opens the
-proxy in your default media player. FFmpeg and ffprobe must be installed and
-available on PATH. The GUI is a local interface and does not upload media.
+The preview reports the segment length, available and selected virtual
+segments, BIBD parameters, candidate/comparison counts, ordering mode, and
+measured directed-pair coverage. The proposed comparisons table describes
+virtual source windows; it does not encode every segment or candidate. Select
+a row and choose **Generate selected comparison** to render just those two
+sequences. Use **Play A** / **Play B**, then save **A good / B bad**, **B good /
+A bad**, or **Tie**. Each result is written to the local SQLite catalog
+immediately. **Dismiss preview** removes the temporary anonymous A/B copies.
+The GUI never runs Bradley-Terry, Elo, or any other ranking.
+
+The BPM estimate uses the first reliable audio-bearing source among at most
+three files, analyzes a bounded onset envelope, and falls back to manual entry
+when the periodicity score is weak. Tempo estimates can be half/double and
+must be confirmed. One project BPM is assumed for all selected sources.
+Available segments are calculated from each file's duration and beat-grid
+length; only the `v` virtual treatments needed by the selected plane are saved.
+The source media remain read-only. FFmpeg and ffprobe must be installed and
+available on PATH. The GUI is local and does not upload media.
 
 ## Typical workflow
 
-Use the Fano plane as the pilot: 7 treatments, block size 3, 7 blocks, cyclic
-ordering, 21 candidates, and 63 comparisons at 3 per candidate.
+For a small pilot, use the Fano plane: 7 treatments, block size 3, 7 blocks,
+cyclic ordering, 21 candidates, and 63 proposed comparisons at 3 per candidate.
+The GUI creates its BIBD and comparison schedule from virtual segments before
+rendering any media.
 
 ```powershell
 # Initialize the local SQLite catalog.

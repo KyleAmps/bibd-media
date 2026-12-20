@@ -22,6 +22,44 @@ CREATE TABLE IF NOT EXISTS media_files (
     channels INTEGER,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS beat_grid_plans (
+    plan_id TEXT PRIMARY KEY,
+    media_type TEXT NOT NULL CHECK (media_type IN ('video', 'audio')),
+    bpm REAL NOT NULL CHECK (bpm > 0),
+    subdivisions_per_beat INTEGER NOT NULL CHECK (
+        subdivisions_per_beat IN (1, 2, 4, 8)
+    ),
+    units_per_segment INTEGER NOT NULL CHECK (
+        units_per_segment BETWEEN 1 AND 64
+    ),
+    segment_duration_seconds REAL NOT NULL CHECK (
+        segment_duration_seconds >= 0.25
+    ),
+    offset_seconds REAL NOT NULL CHECK (offset_seconds >= 0),
+    detected_media_id TEXT REFERENCES media_files(media_id),
+    detected_bpm REAL,
+    detection_score REAL,
+    bpm_confirmed INTEGER NOT NULL CHECK (bpm_confirmed IN (0, 1)),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS beat_grid_sources (
+    plan_id TEXT NOT NULL REFERENCES beat_grid_plans(plan_id)
+        ON DELETE CASCADE,
+    media_id TEXT NOT NULL REFERENCES media_files(media_id),
+    available_segments INTEGER NOT NULL CHECK (available_segments >= 0),
+    selected_ordinals_json TEXT NOT NULL,
+    PRIMARY KEY(plan_id, media_id)
+);
+CREATE TABLE IF NOT EXISTS virtual_segments (
+    segment_id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL REFERENCES beat_grid_plans(plan_id)
+        ON DELETE CASCADE,
+    media_id TEXT NOT NULL REFERENCES media_files(media_id),
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    start_seconds REAL NOT NULL CHECK (start_seconds >= 0),
+    duration_seconds REAL NOT NULL CHECK (duration_seconds >= 0.25),
+    UNIQUE(plan_id, media_id, ordinal)
+);
 CREATE TABLE IF NOT EXISTS clips (
     clip_id TEXT PRIMARY KEY,
     media_id TEXT NOT NULL REFERENCES media_files(media_id),
@@ -47,6 +85,11 @@ CREATE TABLE IF NOT EXISTS designs (
     resolution INTEGER NOT NULL,
     review_budget INTEGER NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS design_segment_plans (
+    design_id TEXT PRIMARY KEY REFERENCES designs(design_id)
+        ON DELETE CASCADE,
+    plan_id TEXT NOT NULL REFERENCES beat_grid_plans(plan_id)
 );
 CREATE TABLE IF NOT EXISTS blocks (
     block_id TEXT PRIMARY KEY,
@@ -100,6 +143,8 @@ CREATE TABLE IF NOT EXISTS ratings (
     PRIMARY KEY(design_id, candidate_id, method)
 );
 CREATE INDEX IF NOT EXISTS idx_clips_media ON clips(media_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_virtual_segments_plan
+    ON virtual_segments(plan_id, media_id, ordinal);
 CREATE INDEX IF NOT EXISTS idx_candidates_design ON candidates(design_id);
 CREATE INDEX IF NOT EXISTS idx_comparisons_session ON comparisons(session_id);
 """
@@ -131,7 +176,7 @@ class Catalog:
     def initialize(self):
         with self.connection() as connection:
             connection.executescript(_SCHEMA)
-            connection.execute("PRAGMA user_version = 2")
+            connection.execute("PRAGMA user_version = 3")
 
     def add_media_file(
         self, path, media_type, duration_seconds, size_bytes, modified_ns,
@@ -192,6 +237,153 @@ class Catalog:
         if row is None:
             raise KeyError("unknown media id: {}".format(media_id))
         return dict(row)
+
+    def create_beat_grid_plan(
+        self,
+        media_type,
+        bpm,
+        subdivisions_per_beat,
+        units_per_segment,
+        segment_duration_seconds,
+        offset_seconds,
+        sources,
+        segments,
+        detected_media_id=None,
+        detected_bpm=None,
+        detection_score=None,
+        bpm_confirmed=True,
+        plan_id=None,
+    ):
+        plan_id = plan_id or uuid.uuid4().hex
+        with self.connection() as connection:
+            registered = {
+                row["media_id"]: row["media_type"]
+                for row in connection.execute(
+                    "SELECT media_id, media_type FROM media_files"
+                )
+            }
+            if any(
+                source["media_id"] not in registered
+                or registered[source["media_id"]] != media_type
+                for source in sources
+            ):
+                raise ValueError(
+                    "every beat-grid source must be registered with the "
+                    "selected media type"
+                )
+            if (
+                detected_media_id is not None
+                and detected_media_id not in registered
+            ):
+                raise KeyError(
+                    "unknown BPM detection source: {}".format(
+                        detected_media_id
+                    )
+                )
+            connection.execute(
+                """INSERT INTO beat_grid_plans
+                   (plan_id, media_type, bpm, subdivisions_per_beat,
+                    units_per_segment, segment_duration_seconds,
+                    offset_seconds, detected_media_id, detected_bpm,
+                    detection_score, bpm_confirmed)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    plan_id, media_type, float(bpm),
+                    subdivisions_per_beat, units_per_segment,
+                    float(segment_duration_seconds), float(offset_seconds),
+                    detected_media_id, detected_bpm, detection_score,
+                    int(bpm_confirmed),
+                ),
+            )
+            for source in sources:
+                connection.execute(
+                    """INSERT INTO beat_grid_sources
+                       (plan_id, media_id, available_segments,
+                        selected_ordinals_json)
+                       VALUES (?, ?, ?, ?)""",
+                    (
+                        plan_id, source["media_id"],
+                        source["available_segments"],
+                        json.dumps(source["selected_ordinals"]),
+                    ),
+                )
+            for segment in segments:
+                connection.execute(
+                    """INSERT INTO virtual_segments
+                       (segment_id, plan_id, media_id, ordinal,
+                        start_seconds, duration_seconds)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (
+                        segment["segment_id"], plan_id, segment["media_id"],
+                        segment["ordinal"], segment["start_seconds"],
+                        segment["duration_seconds"],
+                    ),
+                )
+        return plan_id
+
+    def get_beat_grid_plan(self, plan_id):
+        with self.connection() as connection:
+            plan = connection.execute(
+                "SELECT * FROM beat_grid_plans WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if plan is None:
+                raise KeyError("unknown beat-grid plan: {}".format(plan_id))
+            sources = connection.execute(
+                """SELECT beat_grid_sources.*, media_files.path,
+                          media_files.duration_seconds AS source_duration
+                   FROM beat_grid_sources
+                   JOIN media_files USING(media_id)
+                   WHERE plan_id = ? ORDER BY media_files.path COLLATE NOCASE""",
+                (plan_id,),
+            ).fetchall()
+            segments = connection.execute(
+                """SELECT virtual_segments.*, media_files.path,
+                          media_files.channels
+                   FROM virtual_segments
+                   JOIN media_files USING(media_id)
+                   WHERE plan_id = ?
+                   ORDER BY media_files.path COLLATE NOCASE, ordinal""",
+                (plan_id,),
+            ).fetchall()
+        return {
+            "plan": dict(plan),
+            "sources": [
+                dict(
+                    row,
+                    selected_ordinals=json.loads(
+                        row["selected_ordinals_json"]
+                    ),
+                )
+                for row in sources
+            ],
+            "segments": [dict(row) for row in segments],
+        }
+
+    def get_virtual_segments(self, segment_ids):
+        if not segment_ids:
+            return []
+        placeholders = ",".join("?" for _ in segment_ids)
+        with self.connection() as connection:
+            rows = connection.execute(
+                """SELECT virtual_segments.*, media_files.path,
+                          media_files.channels, media_files.size_bytes,
+                          media_files.modified_ns, beat_grid_plans.media_type
+                   FROM virtual_segments
+                   JOIN media_files USING(media_id)
+                   JOIN beat_grid_plans USING(plan_id)
+                   WHERE segment_id IN ({})""".format(placeholders),
+                tuple(segment_ids),
+            )
+            found = {row["segment_id"]: dict(row) for row in rows}
+        missing = set(segment_ids) - set(found)
+        if missing:
+            raise KeyError(
+                "unknown virtual segment IDs: {}".format(
+                    ", ".join(sorted(missing))
+                )
+            )
+        return [found[segment_id] for segment_id in segment_ids]
 
     def add_clip(
         self, media_id, ordinal, start_seconds, duration_seconds, path,
@@ -304,6 +496,118 @@ class Catalog:
                     ),
                 )
         return design_id
+
+    def create_virtual_design(
+        self,
+        media_type,
+        parameters,
+        order_mode,
+        resolution,
+        review_budget,
+        blocks,
+        candidates,
+        plan_id,
+        treatment_segment_ids,
+        design_id=None,
+    ):
+        if (
+            treatment_segment_ids is None
+            or len(treatment_segment_ids) != parameters["v"]
+            or any(not isinstance(segment_id, str)
+                   for segment_id in treatment_segment_ids)
+            or len(set(treatment_segment_ids)) != parameters["v"]
+        ):
+            raise ValueError(
+                "one unique ordered string segment ID is required per "
+                "treatment"
+            )
+        design_id = design_id or uuid.uuid4().hex
+        placeholders = ",".join("?" for _ in treatment_segment_ids)
+        with self.connection() as connection:
+            plan = connection.execute(
+                """SELECT media_type FROM beat_grid_plans
+                   WHERE plan_id = ?""",
+                (plan_id,),
+            ).fetchone()
+            if plan is None:
+                raise KeyError("unknown beat-grid plan: {}".format(plan_id))
+            if plan["media_type"] != media_type:
+                raise ValueError("plan media_type does not match design")
+            segments = connection.execute(
+                """SELECT segment_id, plan_id FROM virtual_segments
+                   WHERE segment_id IN ({})""".format(placeholders),
+                tuple(treatment_segment_ids),
+            ).fetchall()
+            if len(segments) != len(treatment_segment_ids):
+                raise ValueError(
+                    "every treatment segment must exist in the catalog"
+                )
+            if any(row["plan_id"] != plan_id for row in segments):
+                raise ValueError(
+                    "all treatment segments must belong to the selected plan"
+                )
+            connection.execute(
+                """INSERT INTO designs
+                   (design_id, media_type, v, b, r, k, lambda,
+                    treatment_clip_ids_json, order_mode, resolution,
+                    review_budget)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    design_id, media_type, parameters["v"], parameters["b"],
+                    parameters["r"], parameters["k"], parameters["lambda"],
+                    json.dumps(list(treatment_segment_ids)), order_mode,
+                    resolution, review_budget,
+                ),
+            )
+            connection.execute(
+                """INSERT INTO design_segment_plans (design_id, plan_id)
+                   VALUES (?, ?)""",
+                (design_id, plan_id),
+            )
+            block_ids = []
+            for block_index, block in enumerate(blocks):
+                block_id = "{}:{}".format(design_id, block_index)
+                block_ids.append(block_id)
+                connection.execute(
+                    """INSERT INTO blocks
+                       (block_id, design_id, block_index, treatment_ids_json)
+                       VALUES (?, ?, ?, ?)""",
+                    (
+                        block_id, design_id, block_index,
+                        json.dumps(list(block)),
+                    ),
+                )
+            for candidate in candidates:
+                block_index = int(candidate.block_id)
+                connection.execute(
+                    """INSERT INTO candidates
+                       (candidate_id, design_id, block_id,
+                        ordered_clip_ids_json, order_mode, group_element,
+                        orbit_id, is_orbit_representative)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        candidate.candidate_id, design_id,
+                        block_ids[block_index],
+                        json.dumps(list(candidate.clip_ids)),
+                        candidate.order_mode, candidate.group_element,
+                        candidate.orbit_id,
+                        int(candidate.is_orbit_representative),
+                    ),
+                )
+        return design_id
+
+    def get_design_segment_plan(self, design_id):
+        with self.connection() as connection:
+            row = connection.execute(
+                """SELECT plan_id FROM design_segment_plans
+                   WHERE design_id = ?""",
+                (design_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(
+                "design has no virtual segment plan: {}".format(design_id)
+            )
+        return row["plan_id"]
 
     def get_design(self, design_id):
         with self.connection() as connection:

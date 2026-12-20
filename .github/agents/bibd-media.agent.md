@@ -47,3 +47,14 @@ the durable source for the full project brief.
   instruction overrides the brief, but the change must be recorded.
 - Prefer the smallest admissible candidate set and report uncertainty or
   hardware limits rather than implying unsupported guarantees.
+- The GUI workflow is planning-first: confirm BPM, plan virtual beat-grid
+  segments and comparisons, render only a selected pair, and immediately
+  persist Good/Bad/Tie. Do not rank automatically in this workflow. The
+  existing CLI ranking commands remain separate and explicit.
+- If BPM is not supplied, attempt estimation on at most the first three
+  audio-bearing files. Treat estimates as suggestions, reject weak periodicity,
+  require confirmation, and allow manual entry. Report the single-project-BPM
+  assumption and half/double-tempo ambiguity.
+- Do not eagerly encode all source segments or candidates. Persist virtual
+  windows and render only the pair the user selects. Record this later-user
+  change in `docs/DECISIONS.md`.
