@@ -133,26 +133,36 @@ VLC runtime are loaded only when a sequence is played, keeping startup fast
 and avoiding repeated installation checks. On Windows, FFmpeg and ffprobe
 run without opening console windows.
 
-The GUI has two tabs. On **1. Plan**, enter or browse to a directory of
-project media, choose audio/video, and select **Scan folder / detect BPM**.
-The program tries up to the first three eligible files with audio streams and
-builds a new level-one design when it finds a reliable BPM. It shows the source,
-estimate, periodicity score, and alternative peaks; estimates can be edited.
-Alternatively, enter BPM manually and select **Confirm BPM and build
-preview**; the application registers the sources and builds a new level-one
-design without detection. Either action restarts the review, including when
-you change the folder or beat-grid settings. Existing decisions remain in the
+The GUI has three tabs. On **1. Plan**, enter or browse to a directory of
+project media and select **Scan folder / detect BPM**.
+The program examines every registered media file when there are at most 20,
+or the first 20 (in path order) when there are more. Files without audio are
+reported but cannot be analyzed. Audio and video are detected automatically;
+a project must contain only one of those types. After scanning, the GUI opens
+the editor with the most common group of reliable BPM estimates. It shows the
+estimate and an agreement confidence; estimates can be edited.
+Alternatively, enter BPM manually and select **Confirm BPM and edit
+segments**; the application registers sources without detection. Either action
+restarts editing and review. Existing decisions remain in the
 local catalog but are not carried into the new design. If no reliable estimate
-is found after a scan, enter BPM manually and confirm. The BPM scan window can
-be set to 8, 12, or 15
-seconds (12 seconds by default). Then choose subdivisions per beat, grid units
-per segment, and a starting treatment size. With fewer than 10 registered
-source files, both orders of each pair are included automatically at every
-level. With 10 or more source files, the current fixed order is retained.
+is found after a scan, enter BPM manually and confirm.
 
-The resizable, scrollable design preview separates the plan overview, BIBD
-parameters, ordering/coverage caveats, and source inventory. Once the design
-is built, the GUI opens **2. Review**. The candidate table has its own
+On **2. Edit**, each audio source has a low-resolution waveform, and each
+video source has a thumbnail timeline. Click a timeline to add a segment and
+drag its start or end marker to adjust it. Choose the initial length in whole
+beats (four by default); markers snap to whole beats from time zero. This grid
+does not identify the actual beat phase of a recording. Enable **Free resizing**
+to place markers without snapping. Use **Add segment at next click** to add
+overlapping segments, and select a segment before removing it. Segment lengths
+may differ; the selected duration is shown in seconds, beats and bars (using
+four beats per bar). Very short rendered segments remain subject to audio sample
+and video frame timing. Confirm at least three segments to proceed.
+
+On **3. Review**, the selected segment count supplies \(v\); the displayed
+complete-pair design has \(k=2\), \(\lambda=1\), \(b=v(v-1)/2\), and
+\(r=v-1\). Confirm the parameters to build the candidate table. With fewer
+than 10 registered source files, both orders of each pair are included
+automatically at every level; otherwise fixed order is used. The table has its own
 scrollbars and is resizable alongside the player; a page contains up to 100
 candidate rows.
 
@@ -176,8 +186,9 @@ The GUI never runs Bradley-Terry, Elo, or any other ranking.
 After marking winners, choose **Build next level from good sequences** to
 replace the candidate table with a new pairwise BIBD over the distinct
 winning ordered sequences. Each new candidate joins two complete parent
-sequences, so sequences grow at every level; BPM and subdivision settings do
-not change. Repeated wins for the same ordered sequence count once. With
+sequences, so the number of original segments doubles at each level, though
+durations need not double when selected segments have different lengths.
+Repeated wins for the same ordered sequence count once. With
 \(m\) good parent sequences and \(m \ge 3\), the pairwise BIBD creates
 \(\binom{m}{2}\) candidates in fixed-order mode or twice that many when
 both orders are enabled. For example, 20 parents produce 190 or 380 review
@@ -196,24 +207,23 @@ Scrollable sequence lists are provided in the final and collection previews.
 These actions lazily render or reuse low-resolution preview proxies; they do
 not create a combined final media file or output destination.
 
-The BPM estimate uses the first reliable audio-bearing source among at most
-three files, analyzes a bounded onset envelope, and falls back to manual entry
-when the periodicity score is weak. Analysis decodes at most the selected
-8/12/15 seconds of 8 kHz mono PCM per attempted source. Tempo estimates can be
-half/double; check the estimate and confirm an edited value if needed. One
-project BPM is assumed for all selected sources.
-Every GUI treatment uses the same user-configured beat-grid duration; partial
-source tails are excluded. The selected plane order sets a starting treatment
-count; if too few full windows are available, the largest smaller supported
-plane size is used. The actual support design is a complete-pair BIBD, so each
-candidate joins exactly two treatments. For 3–6 available windows, all
-available treatments are paired; fewer than three produces an
-insufficient-material error. Each iterative level also joins two whole parent
-sequences, doubling sequence length at each level. The design preview reports
-the target and selected treatment counts. Review rows show one visible
+For each of the first 20 registered files, BPM detection analyzes a bounded
+onset envelope and rejects estimates with weak periodicity. The largest group
+of remaining estimates whose range is within 4% supplies its median as the
+project BPM; ties are resolved by choosing the lower group. Agreement confidence
+is the percentage of all attempted files, including unsuccessful ones, in that
+group. It measures agreement, **not** the probability that the tempo is correct;
+a single usable file cannot establish cross-file agreement. Analysis decodes at
+most 12 seconds of 8 kHz mono PCM per attempted source.
+Tempo estimates can be half/double; check the estimate and confirm an edited
+value if needed. If none are usable, enter BPM manually. One project BPM is
+assumed for all selected sources.
+The CLI still supports projective-plane order \(q\) independently.
+Each iterative level joins two whole parent sequences. Review rows show one visible
 sequence label; each row can be marked good or left unmarked and excluded.
-Labels identify numbered source occurrences with `MM:SS` start times, without
-filenames or displayed durations.
+Labels use source numbers and `MM:SS` start and end times, with fractional
+seconds when needed, without filenames. Only sources with selected segments appear in the source
+inventory and rows; an unselected source is not necessarily silent.
 Source probing uses a bounded two-worker pool; media encoding remains
 single-worker. Video clips use x264's `ultrafast` preset for shorter render
 waits, which can increase output size. The source media remain read-only.

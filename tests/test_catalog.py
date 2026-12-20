@@ -1,4 +1,5 @@
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -45,6 +46,68 @@ def test_catalog_persists_design_candidate_metadata(tmp_path):
     assert len(stored) == 21
     assert stored[0]["ordered_clip_ids"]
     assert set(stored[0]["ordered_clip_ids"]).issubset(set(clip_ids))
+
+
+def test_existing_beat_grid_plans_migrate_with_default_bar_length(tmp_path):
+    from bibd_media.catalog import _SCHEMA
+
+    path = tmp_path / "catalog.sqlite"
+    old_schema = _SCHEMA.replace(
+        "    beats_per_bar INTEGER NOT NULL DEFAULT 4 CHECK (beats_per_bar > 0),\n",
+        "",
+    )
+    with sqlite3.connect(path) as connection:
+        connection.executescript(old_schema)
+        connection.execute("PRAGMA user_version = 5")
+        connection.execute(
+            """INSERT INTO beat_grid_plans
+               (plan_id, media_type, bpm, subdivisions_per_beat,
+                units_per_segment, segment_duration_seconds,
+                offset_seconds, bpm_confirmed)
+               VALUES ('old', 'audio', 120, 4, 16, 2, 0, 1)"""
+        )
+
+    catalog = Catalog(path)
+
+    assert catalog.get_beat_grid_plan("old")["plan"]["beats_per_bar"] == 4
+    with catalog.connection() as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+
+
+def test_existing_segments_survive_migration_to_variable_durations(tmp_path):
+    from bibd_media.catalog import _SCHEMA
+
+    path = tmp_path / "old.sqlite"
+    old_schema = _SCHEMA.replace(
+        "duration_seconds REAL NOT NULL CHECK (duration_seconds > 0),",
+        "duration_seconds REAL NOT NULL CHECK (duration_seconds >= 0.25),",
+        1,
+    )
+    with sqlite3.connect(path) as connection:
+        connection.executescript(old_schema)
+        connection.execute("PRAGMA user_version = 6")
+        connection.execute(
+            "INSERT INTO media_files (media_id, path, media_type, duration_seconds, "
+            "size_bytes, modified_ns) VALUES ('m', 'old.wav', 'audio', 10, 1, 1)"
+        )
+        connection.execute(
+            "INSERT INTO beat_grid_plans (plan_id, media_type, bpm, "
+            "subdivisions_per_beat, units_per_segment, segment_duration_seconds, "
+            "offset_seconds, bpm_confirmed) VALUES ('p', 'audio', 120, 4, 16, 2, 0, 1)"
+        )
+        connection.execute(
+            "INSERT INTO virtual_segments VALUES ('old', 'p', 'm', 0, 0, 2)"
+        )
+
+    catalog = Catalog(path)
+    with catalog.connection() as connection:
+        connection.execute(
+            "INSERT INTO virtual_segments VALUES ('short', 'p', 'm', 1, 2, 0.1)"
+        )
+        rows = connection.execute(
+            "SELECT segment_id, duration_seconds FROM virtual_segments ORDER BY ordinal"
+        ).fetchall()
+    assert [tuple(row) for row in rows] == [("old", 2), ("short", 0.1)]
 
 
 def test_candidate_review_rows_persist_good_only_and_default_to_excluded(

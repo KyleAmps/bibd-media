@@ -2,7 +2,7 @@
 
 ## Current validation status
 
-The latest full Python test run reported **107 passed**. It covers BIBD
+The latest full Python test run reported **133 passed**. It covers BIBD
 parameter/block checks, projective planes PG(2,2) through PG(2,5), ordering
 modes, comparison scheduling and ratings, catalog persistence, resource
 guards, synthetic FFmpeg fixtures, GUI behavior, and the CLI.
@@ -24,7 +24,7 @@ The supplied screenshot's pager already reported 63 proposed comparisons.
 The apparent single-row design was a viewport/layout problem: the plan summary
 and controls consumed almost all vertical space, leaving only one Treeview row
 visible and no scrollbars. The new GUI separates planning and reviewing into
-tabs, makes the design details scrollable and resizable, and gives the review
+tabs, makes the design details scrollable, and gives the review
 table and embedded media player separate resizable panes with table scrollbars.
 
 ## Performance investigation
@@ -88,7 +88,8 @@ Fundamental remaining costs and options:
 | Stage | Why it can take time | Possible change | Cost / trade-off |
 |---|---|---|---|
 | Folder ingest | Each discovered file still needs an ffprobe process and metadata read; large folders scale with file count and storage latency. | Let users restrict scanning to a file list or cache validated metadata. | A narrower input may miss relevant media; metadata caching needs robust source-change invalidation. |
-| BPM estimate | Compressed audio must be decoded; up to three sources may be tried when confidence is weak. | Use the 8-second window or provide BPM manually. | Faster, but short/quiet intros and slow or changing tempos become harder to detect. Manual BPM avoids estimator ambiguity. |
+| BPM estimate | Compressed audio must be decoded for each audio-bearing source among the first 20 registered files, then individual estimates are grouped for consensus. | Provide BPM manually. | Manual BPM avoids estimator ambiguity and skips this scan; agreement confidence is not a calibrated probability. |
+| Editor timelines | Audio is decoded across each whole source into a bounded waveform; video uses six low-resolution frame decodes per source. | Provide BPM manually to skip its separate scan. | Timeline preparation can still take time for long files; individual preview errors are shown in the editor. |
 | First selected comparison | Previously unseen virtual segments must be decoded and encoded; both ordered candidate proxies must then be assembled. One render worker is intentionally used. | Use smaller dimensions or a single-pass source-to-sequence renderer. | Smaller proxies reduce fidelity. A single-pass renderer reduces intermediate files but may decode overlapping source segments repeatedly and complicates accurate cuts. |
 | Candidate proxy assembly | The current renderer re-encodes already-normalized segment files. | Try concat stream-copy for normalized segments. | Could remove a full encode pass, but requires identical streams/time bases and validation for timestamps, AAC priming, and concat-boundary playback. |
 | GUI table population | Large designs still require the app to create the full comparison metadata and labels before paging. | Generate labels only for the visible page. | Further reduces startup time and transient memory but requires retaining the candidate/source lookup state and building rows lazily. |

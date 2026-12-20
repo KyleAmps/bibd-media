@@ -3,6 +3,7 @@ import pytest
 from bibd_media.catalog import Catalog
 from bibd_media.planning import (
     create_beat_grid_design,
+    create_selected_segment_design,
     create_sequence_refinement_design,
 )
 from bibd_media.virtual_render import VirtualSegmentRenderer
@@ -37,7 +38,7 @@ def _create_audio_plan(catalog, tmp_path):
         bpm=120,
         subdivisions_per_beat=4,
         units_per_segment=16,
-        plane_order=2,
+        treatment_count=7,
         ordering_mode="fixed",
         proxy_path=tmp_path / "proxies",
     )
@@ -63,6 +64,96 @@ def _create_single_audio_source(catalog, tmp_path, duration_seconds):
         "modified_ns": source.stat().st_mtime_ns,
         "channels": 2,
     }]
+
+
+def test_selected_segments_preserve_variable_lengths_and_form_pairwise_design(
+    tmp_path,
+):
+    catalog = Catalog(tmp_path / "catalog.sqlite")
+    sources = _create_single_audio_source(catalog, tmp_path, 20)
+    media_id = sources[0]["media_id"]
+    selections = [
+        {"media_id": media_id, "start_seconds": start, "end_seconds": end}
+        for start, end in [(0.1, 0.2), (2, 5), (10, 11.5)]
+    ]
+
+    plan = create_selected_segment_design(
+        catalog, sources, "audio", 120, selections,
+        ordering_mode="all_permutations", proxy_path=tmp_path,
+    )
+    saved = catalog.get_beat_grid_plan(plan["plan_id"])
+
+    assert plan["parameters"] == {"v": 3, "b": 3, "r": 2, "k": 2, "lambda": 1}
+    assert plan["candidate_count"] == 6
+    assert [segment["start_seconds"] for segment in saved["segments"]] == [0.1, 2, 10]
+    assert [segment["duration_seconds"] for segment in saved["segments"]] == pytest.approx(
+        [0.1, 3, 1.5]
+    )
+    assert len(catalog.list_candidates(plan["design_id"])) == 6
+
+
+@pytest.mark.parametrize("start,end", [(-1, 1), (1, 1), (1, 21), (float("nan"), 2)])
+def test_selected_segments_reject_invalid_bounds(tmp_path, start, end):
+    catalog = Catalog(tmp_path / "catalog.sqlite")
+    sources = _create_single_audio_source(catalog, tmp_path, 20)
+    selection = {
+        "media_id": sources[0]["media_id"], "start_seconds": start,
+        "end_seconds": end,
+    }
+    with pytest.raises(ValueError, match="boundaries"):
+        create_selected_segment_design(catalog, sources, "audio", 120, [selection] * 3)
+
+
+@pytest.mark.parametrize("media_type", ["audio", "video"])
+def test_selected_segments_render_real_variable_length_sequences(tmp_path, media_type):
+    import shutil
+    import subprocess
+
+    from bibd_media.ffmpeg import probe_media
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("render integration requires ffmpeg and ffprobe")
+    source = tmp_path / ("source.wav" if media_type == "audio" else "source.mp4")
+    signal = (
+        "sine=frequency=440:duration=4" if media_type == "audio"
+        else "testsrc=size=160x90:rate=30:duration=4"
+    )
+    arguments = [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", signal, "-threads", "2",
+    ]
+    if media_type == "video":
+        arguments.extend(["-pix_fmt", "yuv420p"])
+    subprocess.run(arguments + ["-y", str(source)], check=True)
+    metadata = probe_media(source)
+    catalog = Catalog(tmp_path / "catalog.sqlite")
+    media_id = catalog.add_media_file(
+        metadata["path"], media_type, metadata["duration_seconds"],
+        metadata["size_bytes"], metadata["modified_ns"],
+        metadata["width"], metadata["height"], metadata["sample_rate"],
+        metadata["channels"],
+    )
+    media = catalog.get_media_file(media_id)
+    selections = [
+        {"media_id": media_id, "start_seconds": start, "end_seconds": end}
+        for start, end in [(0, 0.1), (1, 1.8), (2, 3.2)]
+    ]
+    plan = create_selected_segment_design(
+        catalog, [media], media_type, 120, selections, proxy_path=tmp_path,
+    )
+    candidate = catalog.list_candidates(plan["design_id"])[0]
+    segments = catalog.get_virtual_segments(candidate["ordered_clip_ids"])
+    expected_duration = sum(segment["duration_seconds"] for segment in segments)
+    renderer = VirtualSegmentRenderer(
+        catalog, tmp_path / "proxies", media_type, width=160, height=90,
+        minimum_free_ram_mb=0, minimum_free_disk_gb=0,
+    )
+    output = renderer.render_candidate(
+        candidate["candidate_id"], candidate["ordered_clip_ids"]
+    )
+    assert probe_media(output)["duration_seconds"] == pytest.approx(
+        expected_duration, abs=0.25
+    )
 
 
 def test_beat_grid_design_persists_virtual_treatments_and_review_rows(
@@ -98,12 +189,14 @@ def test_beat_grid_design_persists_virtual_treatments_and_review_rows(
         bpm=120,
         subdivisions_per_beat=4,
         units_per_segment=16,
-        plane_order=2,
+        treatment_count=7,
+        beats_per_bar=3,
         ordering_mode="fixed",
         proxy_path=tmp_path / "proxies",
     )
 
     stored_plan = database.get_beat_grid_plan(plan["plan_id"])
+    assert stored_plan["plan"]["beats_per_bar"] == 3
     candidates = database.list_candidates(plan["design_id"])
     review_rows = database.list_candidate_review_rows(plan["design_id"])
     segments = database.get_virtual_segments(
@@ -248,7 +341,7 @@ def test_beat_grid_design_persists_virtual_treatments_and_review_rows(
     assert not comparison_preview["comparison_dir"].exists()
 
 
-def test_short_sources_reduce_to_largest_supported_plane(tmp_path):
+def test_short_sources_reduce_to_available_treatments(tmp_path):
     catalog = Catalog(tmp_path / "catalog.sqlite")
     media_files = _create_single_audio_source(catalog, tmp_path, 21)
 
@@ -259,7 +352,7 @@ def test_short_sources_reduce_to_largest_supported_plane(tmp_path):
         bpm=120,
         subdivisions_per_beat=4,
         units_per_segment=16,
-        plane_order=3,
+        treatment_count=13,
         proxy_path=tmp_path / "proxies",
     )
     segments = catalog.get_virtual_segments(
@@ -271,14 +364,53 @@ def test_short_sources_reduce_to_largest_supported_plane(tmp_path):
         ]
     )
 
-    assert plan["requested_support_design"] == "PG(2,3)"
     assert plan["requested_treatment_count"] == 13
     assert plan["support_design"] == "complete-pair BIBD"
-    assert plan["parameters"]["v"] == 7
+    assert plan["parameters"]["v"] == 10
     assert plan["parameters"]["k"] == 2
     assert plan["total_available_segments"] == 10
-    assert plan["selected_segment_count"] == 7
+    assert plan["selected_segment_count"] == 10
     assert all(segment["duration_seconds"] == 2 for segment in segments)
+
+
+@pytest.mark.parametrize("treatment_count", [3, 8, 11])
+def test_requested_v_builds_balanced_pair_design(tmp_path, treatment_count):
+    catalog = Catalog(tmp_path / "catalog.sqlite")
+    media_files = _create_single_audio_source(catalog, tmp_path, 40)
+    plan = create_beat_grid_design(
+        catalog, media_files, "audio", 120, 4, 16,
+        treatment_count=treatment_count, proxy_path=tmp_path / "proxies",
+    )
+    candidates = catalog.list_candidates(plan["design_id"])
+    pairs = {
+        frozenset(candidate["ordered_clip_ids"]) for candidate in candidates
+    }
+
+    assert plan["parameters"] == {
+        "v": treatment_count,
+        "b": treatment_count * (treatment_count - 1) // 2,
+        "r": treatment_count - 1,
+        "k": 2,
+        "lambda": 1,
+    }
+    assert len(pairs) == plan["parameters"]["b"]
+    assert plan["segment_duration_seconds"] == 2
+
+
+@pytest.mark.parametrize(
+    ("treatment_count", "beats_per_bar"), [(2, 4), (True, 4), (7, 0)]
+)
+def test_invalid_v_or_bar_length_is_rejected(
+    tmp_path, treatment_count, beats_per_bar
+):
+    catalog = Catalog(tmp_path / "catalog.sqlite")
+    media_files = _create_single_audio_source(catalog, tmp_path, 40)
+    with pytest.raises(ValueError):
+        create_beat_grid_design(
+            catalog, media_files, "audio", 120, 4, 16,
+            treatment_count=treatment_count, beats_per_bar=beats_per_bar,
+            proxy_path=tmp_path / "proxies",
+        )
 
 
 def test_three_to_six_sources_use_pairwise_design_and_ignore_short_tail(
@@ -294,7 +426,7 @@ def test_three_to_six_sources_use_pairwise_design_and_ignore_short_tail(
         bpm=120,
         subdivisions_per_beat=4,
         units_per_segment=16,
-        plane_order=2,
+        treatment_count=7,
         proxy_path=tmp_path / "proxies",
     )
     segments = catalog.get_virtual_segments(
@@ -329,7 +461,7 @@ def test_fewer_than_three_complete_windows_reports_insufficient_material(
             bpm=120,
             subdivisions_per_beat=4,
             units_per_segment=16,
-            plane_order=2,
+            treatment_count=7,
             proxy_path=tmp_path / "proxies",
         )
 

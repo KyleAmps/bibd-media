@@ -8,6 +8,8 @@ from bibd_media.gui import (
     _candidate_page,
     _elapsed_label,
     _sequence_label,
+    _source_inventory_lines,
+    _source_numbers,
     _time_label,
 )
 
@@ -168,7 +170,7 @@ def test_time_label_formats_segment_offsets():
     assert _time_label(59.9) == "01:00"
 
 
-def test_sequence_label_numbers_sources_and_omits_duration_and_filename():
+def test_sequence_label_numbers_sources_and_shows_selected_boundaries():
     label = _sequence_label(
         [
             {
@@ -182,10 +184,26 @@ def test_sequence_label_numbers_sources_and_omits_duration_and_filename():
                 "duration_seconds": 2.5,
             },
         ],
-        {"media-a": "Source 01", "media-b": "Source 02"},
+        {"media-a": "01", "media-b": "02"},
     )
 
-    assert label == "1. Source 01 — 00:15; 2. Source 02 — 00:08"
+    assert label == "01 — 00:15–00:17.50; 02 — 00:07.50–00:10"
+
+
+def test_source_inventory_omits_unselected_without_renumbering():
+    details = {"sources": [
+        {"media_id": "a", "path": "a.wav", "available_segments": 4,
+         "selected_ordinals": [1]},
+        {"media_id": "b", "path": "b.wav", "available_segments": 2,
+         "selected_ordinals": []},
+        {"media_id": "c", "path": "c.wav", "available_segments": 4,
+         "selected_ordinals": [0]},
+    ]}
+    assert _source_numbers(details) == {"a": "01", "b": "02", "c": "03"}
+    assert _source_inventory_lines(details) == [
+        "Source 01 - a.wav: 1 segment(s) selected",
+        "Source 03 - c.wav: 1 segment(s) selected",
+    ]
 
 
 def test_selecting_candidate_starts_render():
@@ -454,16 +472,8 @@ def test_manual_bpm_confirmation_probes_sources_without_detection(
     gui.path_var.set(str(tmp_path))
     gui.bpm_var = FakeVariable()
     gui.bpm_var.set("120")
-    gui.subdivision_var = FakeVariable()
-    gui.subdivision_var.set("4")
-    gui.units_var = FakeVariable()
-    gui.units_var.set("16")
-    gui.plane_order_var = FakeVariable()
-    gui.plane_order_var.set("2")
-    gui.ordering_var = FakeVariable()
-    gui.ordering_var.set("fixed")
-    gui.media_type_var = FakeVariable()
-    gui.media_type_var.set("audio")
+    gui.notebook = type("Notebook", (), {"tab": lambda *_a, **_kw: None})()
+    gui.edit_tab = "edit"
     gui.pending_sources = None
     gui.pending_source_directory = None
     gui.pending_media_type = None
@@ -478,14 +488,7 @@ def test_manual_bpm_confirmation_probes_sources_without_detection(
     gui._confirm_bpm()
 
     assert workers[0][0] == (
-        gui._build_manual_plan_from_directory,
-        tmp_path,
-        "audio",
-        120,
-        4,
-        16,
-        2,
-        "fixed",
+        gui._analyze_sources, tmp_path, "auto", 120, 12,
     )
     assert workers[0][1] == {}
     assert resets == [True]
@@ -498,10 +501,8 @@ def test_detection_restarts_review_even_when_bpm_is_already_entered(tmp_path):
     gui.path_var.set(str(tmp_path))
     gui.bpm_var = FakeVariable()
     gui.bpm_var.set("120")
-    gui.media_type_var = FakeVariable()
-    gui.media_type_var.set("audio")
-    gui.detection_seconds_var = FakeVariable()
-    gui.detection_seconds_var.set("12")
+    gui.notebook = type("Notebook", (), {"tab": lambda *_a, **_kw: None})()
+    gui.edit_tab = "edit"
     gui.pending_sources = ["stale"]
     gui.pending_detection = {"bpm": 120}
     calls = []
@@ -511,7 +512,7 @@ def test_detection_restarts_review_even_when_bpm_is_already_entered(tmp_path):
     gui._start_analysis()
 
     assert calls == [
-        "reset", (gui._analyze_sources, tmp_path, "audio", None, 12)
+        "reset", (gui._analyze_sources, tmp_path, "auto", None, 12)
     ]
     assert gui.pending_sources is None
     assert gui.pending_detection is None
@@ -549,7 +550,7 @@ def test_reset_review_clears_previous_iteration_and_preview():
     assert ("tab", "review", "disabled") in calls
 
 
-def test_successful_detection_automatically_builds_new_plan():
+def test_successful_detection_automatically_prepares_editor():
     gui = MediaPlanGUI.__new__(MediaPlanGUI)
     gui.busy = True
     gui.progress = FakeProgress()
@@ -560,22 +561,29 @@ def test_successful_detection_automatically_builds_new_plan():
     gui.status_var = FakeVariable()
     gui._update_bpm_controls = lambda: None
     builds = []
-    gui._confirm_bpm = lambda: builds.append(gui.bpm_var.get())
+    gui._prepare_editor = lambda *args: builds.append(args)
 
     gui._handle_event({
         "kind": "bpm_confirmation",
         "sources": [{"media_id": "one"}],
         "manual_bpm": None,
         "detection": {
-            "bpm": 123.0, "path": "source.wav",
-            "score": 0.9, "alternatives": [],
+            "bpm": 123.0, "score": 0.5,
+            "agreeing_sources": 1, "usable_sources": 1,
+            "attempts": [
+                {"path": "source.wav"},
+                {"path": "other.wav", "error": "no audio stream"},
+            ],
         },
         "source_directory": "directory",
         "media_type": "audio",
     })
 
-    assert builds == ["123.0"]
+    assert builds[0][0:3] == ([{"media_id": "one"}], "audio", 123.0)
     assert gui.pending_sources == [{"media_id": "one"}]
+    assert "50% (1/2 files within 4%)" in gui.bpm_note_var.get()
+    assert "Only one file" in gui.bpm_note_var.get()
+    assert "other.wav: no audio stream" in gui.bpm_note_var.get()
 
 
 def test_replanning_replaces_review_with_a_new_first_level(
@@ -609,15 +617,20 @@ def test_replanning_replaces_review_with_a_new_first_level(
                 source, "audio", 40, stat.st_size, stat.st_mtime_ns
             )
             folders.append(folder)
-            sources[folder] = [{"media_id": media_id}]
+            sources[folder] = [{
+                "media_id": media_id, "path": str(source),
+                "duration_seconds": 40, "media_type": "audio",
+            }]
 
         gui._ingest_sources = lambda folder, _type: (sources[folder], [])
         monkeypatch.setattr(gui_module, "missing_ffmpeg_tools", lambda: [])
+        monkeypatch.setattr(gui_module, "audio_waveform", lambda *_args: [[0, 0]])
         monkeypatch.setattr(
             gui_module, "detect_bpm_from_first_sources",
             lambda *_args, **_kwargs: {
-                "bpm": 135, "path": str(folders[1] / "source.wav"),
-                "score": 0.9, "alternatives": [],
+                "bpm": 135, "score": 1.0,
+                "agreeing_sources": 1, "usable_sources": 1,
+                "attempts": [{"path": str(folders[1] / "source.wav")}],
             },
         )
 
@@ -627,29 +640,40 @@ def test_replanning_replaces_review_with_a_new_first_level(
                 root.update()
                 time.sleep(0.02)
             assert not gui.busy
+        def select_and_build():
+            media_id = gui.editor_sources[0]["media_id"]
+            for position in (1, 8, 15):
+                gui.segment_editor._press(
+                    media_id, gui.segment_editor._x(media_id, position)
+                )
+            gui._confirm_segments()
+            gui._build_review()
+            wait_until_ready()
             assert gui.plan_id is not None
 
         gui.path_var.set(str(folders[0]))
         gui.bpm_var.set("120")
         gui._confirm_bpm()
         wait_until_ready()
+        select_and_build()
+        assert len(gui.candidate_rows) == 6
+        assert "selected segments" in gui.design_preview.get("1.0", "end")
         old_plan = gui.plan_id
         old_design = gui.design_id
         gui.level = 3
         gui.rows[gui.candidate_rows[0]["candidate_id"]]["outcome"] = "good"
 
         gui.path_var.set(str(folders[1]))
-        gui.units_var.set("8")
         gui._start_analysis()
         assert gui.plan_id is None and gui.candidate_rows == []
         wait_until_ready()
+        select_and_build()
 
         assert gui.plan_id != old_plan and gui.design_id != old_design
         assert gui.level == 1
         assert all(row["outcome"] is None for row in gui.candidate_rows)
         new_plan = Catalog(gui.database).get_beat_grid_plan(gui.plan_id)
         assert new_plan["plan"]["bpm"] == 135
-        assert new_plan["plan"]["units_per_segment"] == 8
         assert new_plan["sources"][0]["media_id"] == (
             sources[folders[1]][0]["media_id"]
         )
@@ -660,6 +684,7 @@ def test_replanning_replaces_review_with_a_new_first_level(
         gui._confirm_bpm()
         assert gui.plan_id is None and gui.candidate_rows == []
         wait_until_ready()
+        select_and_build()
         assert gui.plan_id != detected_plan and gui.level == 1
         assert Catalog(gui.database).get_beat_grid_plan(
             gui.plan_id
@@ -668,21 +693,110 @@ def test_replanning_replaces_review_with_a_new_first_level(
         root.destroy()
 
 
-def test_manual_plan_path_skips_bpm_detection(tmp_path):
+def test_manual_plan_path_skips_bpm_detection(tmp_path, monkeypatch):
+    import bibd_media.gui as gui_module
+
     gui = MediaPlanGUI.__new__(MediaPlanGUI)
-    sources = [{"media_id": "media-1"}]
-    builds = []
-    gui._emit = lambda _event: None
+    sources = [{"media_id": "media-1", "media_type": "audio"}]
+    events = []
+    gui._emit = events.append
     gui._ingest_sources = lambda _directory, _media_type: (sources, [])
-    gui._build_plan = lambda *args: builds.append(args)
-
-    gui._build_manual_plan_from_directory(
-        tmp_path, "audio", 120, 4, 16, 2, "fixed"
+    monkeypatch.setattr(
+        gui_module, "detect_bpm_from_first_sources",
+        lambda *_args, **_kwargs: pytest.fail("manual BPM must skip detection"),
     )
+    gui._analyze_sources(tmp_path, "auto", 120, 12)
+    assert events[-1]["manual_bpm"] == 120
+    assert events[-1]["detection"] is None
 
-    assert builds == [(
-        sources, "audio", 120, 4, 16, 2, "fixed", None, None, None,
-    )]
+
+def test_editor_rejects_mixed_audio_and_video_projects(tmp_path):
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.database = tmp_path / "catalog.sqlite"
+    gui._run_cli = lambda _args: {
+        "ingested": [{"media_type": "audio"}, {"media_type": "video"}],
+        "skipped": [],
+    }
+    with pytest.raises(GuiRunError, match="both audio and video"):
+        gui._ingest_sources(tmp_path, "auto")
+
+
+@pytest.mark.parametrize("source_count", [1, 19, 20, 21])
+def test_bpm_scan_processes_all_sources_up_to_20(
+    tmp_path, monkeypatch, source_count
+):
+    import bibd_media.tempo as tempo
+
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    sources = [
+        {"media_id": str(index), "path": str(index), "has_audio": True,
+         "media_type": "audio"}
+        for index in range(source_count)
+    ]
+    gui._ingest_sources = lambda *_args: (sources, [])
+    events = []
+    gui._emit = events.append
+    scanned = []
+
+    def estimate(path, seconds=15):
+        scanned.append((path, seconds))
+        return [{"bpm": 120, "score": 0.8}]
+
+    monkeypatch.setattr(tempo, "estimate_bpm_from_file", estimate)
+    gui._analyze_sources(tmp_path, "audio", None, 12)
+
+    expected_count = min(source_count, 20)
+    assert scanned == [(str(index), 12) for index in range(expected_count)]
+    assert len(events[-1]["detection"]["attempts"]) == expected_count
+    assert events[-1]["detection"]["agreeing_sources"] == expected_count
+
+
+def test_real_wav_ingest_and_bpm_consensus(tmp_path):
+    import math
+    import shutil
+    import struct
+    import wave
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("BPM integration test requires ffmpeg and ffprobe")
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    sample_rate = 8000
+    for index, bpm in enumerate((90, 120, 118, 120, None)):
+        samples = bytearray()
+        for sample in range(sample_rate * 9):
+            elapsed = sample / sample_rate
+            pulse = bpm and elapsed % (60 / bpm) < 0.04
+            value = (
+                int(20000 * math.sin(2 * math.pi * 440 * elapsed))
+                if pulse else 0
+            )
+            samples.extend(struct.pack("<h", value))
+        with wave.open(str(media_dir / "{}.wav".format(index)), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(sample_rate)
+            wav.writeframes(samples)
+
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.database = tmp_path / "catalog.sqlite"
+    events = []
+    gui._emit = events.append
+    gui._analyze_sources(media_dir, "audio", None, 8)
+
+    assert events[-1]["kind"] == "bpm_confirmation"
+    detection = events[-1]["detection"]
+    assert detection["bpm"] == pytest.approx(120, abs=1)
+    assert detection["attempts"][0]["candidates"][0]["bpm"] == pytest.approx(
+        90, abs=1
+    )
+    assert detection["attempts"][2]["candidates"][0]["bpm"] == pytest.approx(
+        118, abs=1
+    )
+    assert detection["agreeing_sources"] == 3
+    assert detection["usable_sources"] == 4
+    assert detection["score"] == 0.6
+    assert "no repeating onset" in detection["attempts"][4]["error"]
 
 
 @pytest.mark.parametrize(
@@ -710,13 +824,25 @@ def test_gui_plan_automatically_selects_ordering_by_source_count(
     events = []
     gui._emit = events.append
 
-    gui._build_plan(
-        sources, "audio", 120, 4, 16, 2, "fixed", None, None, None
-    )
+    selections = [
+        {"media_id": source["media_id"], "start_seconds": 1, "end_seconds": 3}
+        for source in sources[:7]
+    ]
+    gui._build_selected_plan(sources, "audio", 120, selections, None)
 
     assert events[-1]["kind"] == "plan_ready"
     assert events[-1]["plan"]["order_mode"] == expected_mode
     assert len(events[-1]["rows"]) == expected_rows
+    details = events[-1]["plan_details"]
+    unselected = {
+        number for source, number in zip(
+            details["sources"], _source_numbers(details).values()
+        ) if not source["selected_ordinals"]
+    }
+    for row in events[-1]["rows"]:
+        assert "Source" not in row["label"]
+        row_numbers = {part.split(" — ")[0] for part in row["label"].split("; ")}
+        assert row_numbers.isdisjoint(unselected)
     candidates = catalog.list_candidates(events[-1]["plan"]["design_id"])
     orders = {tuple(candidate["ordered_clip_ids"]) for candidate in candidates}
     if source_count == 9:

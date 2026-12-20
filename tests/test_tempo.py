@@ -36,7 +36,7 @@ def test_file_tempo_scan_uses_bounded_downsampled_pcm(monkeypatch):
             "samples_per_chunk": samples_per_chunk,
             "threads": threads,
         })
-        for _ in range(1000):
+        for _ in range(2000):
             observed["chunks"] = observed.get("chunks", 0) + 1
             yield b"\0\0" * samples_per_chunk
 
@@ -47,33 +47,33 @@ def test_file_tempo_scan_uses_bounded_downsampled_pcm(monkeypatch):
     assert observed == {
         "sample_rate": 8000,
         "channels": 1,
-        "samples_per_chunk": 160,
+        "samples_per_chunk": 80,
         "threads": 2,
-        "chunks": 750,
+        "chunks": 1500,
     }
 
 
-def test_low_confidence_estimate_falls_back_to_next_source(monkeypatch):
+def test_consensus_excludes_weak_estimates_and_counts_all_attempts(monkeypatch):
     sources = [
         {
             "media_id": "first",
             "path": "first.wav",
-            "channels": 1,
+            "has_audio": True,
         },
         {
             "media_id": "second",
             "path": "second.wav",
-            "channels": 1,
+            "has_audio": True,
         },
         {
             "media_id": "third",
             "path": "third.wav",
-            "channels": 1,
+            "has_audio": True,
         },
         {
             "media_id": "fourth",
             "path": "fourth.wav",
-            "channels": 1,
+            "has_audio": False,
         },
     ]
 
@@ -83,26 +83,32 @@ def test_low_confidence_estimate_falls_back_to_next_source(monkeypatch):
         observed_windows.append(seconds)
         if path == "first.wav":
             return [{"bpm": 90.0, "score": 0.04}]
-        return [{"bpm": 120.0, "score": 0.8}]
+        return [{
+            "bpm": 120.0 if path == "second.wav" else 122.0,
+            "score": 0.8,
+        }]
 
     monkeypatch.setattr(tempo, "estimate_bpm_from_file", estimate)
     result = detect_bpm_from_first_sources(
         sources, analysis_seconds=12
     )
 
-    assert result["media_id"] == "second"
-    assert result["bpm"] == 120.0
-    assert observed_windows == [12, 12]
-    assert len(result["attempts"]) == 2
+    assert result["bpm"] == 121.0
+    assert result["score"] == 0.5
+    assert result["agreeing_sources"] == 2
+    assert result["usable_sources"] == 2
+    assert observed_windows == [12, 12, 12]
+    assert len(result["attempts"]) == 4
     assert "weak periodicity score" in result["attempts"][0]["error"]
+    assert result["attempts"][3]["error"] == "no audio stream"
 
 
-def test_detection_returns_manual_fallback_after_first_three_fail(monkeypatch):
+def test_detection_returns_manual_fallback_when_all_fail(monkeypatch):
     sources = [
         {
             "media_id": "source-{}".format(index),
             "path": "source-{}.wav".format(index),
-            "channels": 1,
+            "has_audio": True,
         }
         for index in range(4)
     ]
@@ -114,4 +120,22 @@ def test_detection_returns_manual_fallback_after_first_three_fail(monkeypatch):
     result = detect_bpm_from_first_sources(sources)
 
     assert result["bpm"] is None
-    assert len(result["attempts"]) == 3
+    assert len(result["attempts"]) == 4
+
+
+def test_consensus_uses_most_common_estimate_and_breaks_ties(monkeypatch):
+    sources = [
+        {"media_id": str(index), "path": str(index), "has_audio": True}
+        for index in range(4)
+    ]
+    bpms = [120, 90, 90, 120]
+
+    def estimate(path, seconds=15):
+        return [{"bpm": bpms[int(path)], "score": 0.8}]
+
+    monkeypatch.setattr(tempo, "estimate_bpm_from_file", estimate)
+    result = detect_bpm_from_first_sources(sources)
+
+    assert result["bpm"] == 90
+    assert result["agreeing_sources"] == 2
+    assert result["score"] == 0.5

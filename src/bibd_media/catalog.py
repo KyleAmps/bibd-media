@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS beat_grid_plans (
     units_per_segment INTEGER NOT NULL CHECK (
         units_per_segment BETWEEN 1 AND 64
     ),
+    beats_per_bar INTEGER NOT NULL DEFAULT 4 CHECK (beats_per_bar > 0),
     segment_duration_seconds REAL NOT NULL CHECK (
         segment_duration_seconds >= 0.25
     ),
@@ -57,7 +58,7 @@ CREATE TABLE IF NOT EXISTS virtual_segments (
     media_id TEXT NOT NULL REFERENCES media_files(media_id),
     ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
     start_seconds REAL NOT NULL CHECK (start_seconds >= 0),
-    duration_seconds REAL NOT NULL CHECK (duration_seconds >= 0.25),
+    duration_seconds REAL NOT NULL CHECK (duration_seconds > 0),
     UNIQUE(plan_id, media_id, ordinal)
 );
 CREATE TABLE IF NOT EXISTS clips (
@@ -191,8 +192,46 @@ class Catalog:
 
     def initialize(self):
         with self.connection() as connection:
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
             connection.executescript(_SCHEMA)
-            connection.execute("PRAGMA user_version = 5")
+            connection.execute("BEGIN")
+            columns = {
+                row["name"] for row in connection.execute(
+                    "PRAGMA table_info(beat_grid_plans)"
+                )
+            }
+            if "beats_per_bar" not in columns:
+                connection.execute(
+                    "ALTER TABLE beat_grid_plans ADD COLUMN "
+                    "beats_per_bar INTEGER NOT NULL DEFAULT 4 "
+                    "CHECK (beats_per_bar > 0)"
+                )
+            if version < 7:
+                connection.execute(
+                    """CREATE TABLE virtual_segments_v7 (
+                        segment_id TEXT PRIMARY KEY,
+                        plan_id TEXT NOT NULL REFERENCES beat_grid_plans(plan_id)
+                            ON DELETE CASCADE,
+                        media_id TEXT NOT NULL REFERENCES media_files(media_id),
+                        ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+                        start_seconds REAL NOT NULL CHECK (start_seconds >= 0),
+                        duration_seconds REAL NOT NULL CHECK (duration_seconds > 0),
+                        UNIQUE(plan_id, media_id, ordinal)
+                    )"""
+                )
+                connection.execute(
+                    "INSERT INTO virtual_segments_v7 "
+                    "SELECT * FROM virtual_segments"
+                )
+                connection.execute("DROP TABLE virtual_segments")
+                connection.execute(
+                    "ALTER TABLE virtual_segments_v7 RENAME TO virtual_segments"
+                )
+                connection.execute(
+                    "CREATE INDEX idx_virtual_segments_plan "
+                    "ON virtual_segments(plan_id, media_id, ordinal)"
+                )
+            connection.execute("PRAGMA user_version = 7")
 
     def add_media_file(
         self, path, media_type, duration_seconds, size_bytes, modified_ns,
@@ -269,6 +308,7 @@ class Catalog:
         detection_score=None,
         bpm_confirmed=True,
         plan_id=None,
+        beats_per_bar=4,
     ):
         plan_id = plan_id or uuid.uuid4().hex
         with self.connection() as connection:
@@ -299,13 +339,13 @@ class Catalog:
             connection.execute(
                 """INSERT INTO beat_grid_plans
                    (plan_id, media_type, bpm, subdivisions_per_beat,
-                    units_per_segment, segment_duration_seconds,
+                    units_per_segment, beats_per_bar, segment_duration_seconds,
                     offset_seconds, detected_media_id, detected_bpm,
                     detection_score, bpm_confirmed)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     plan_id, media_type, float(bpm),
-                    subdivisions_per_beat, units_per_segment,
+                    subdivisions_per_beat, units_per_segment, beats_per_bar,
                     float(segment_duration_seconds), float(offset_seconds),
                     detected_media_id, detected_bpm, detection_score,
                     int(bpm_confirmed),

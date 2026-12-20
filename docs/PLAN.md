@@ -10,16 +10,14 @@ The GUI supports planning-first beat-grid reviews, selected-only rendering,
 positive-only good-sequence judgments, and iterative sequence growth.
 The separate CLI retains A/B comparison and ranking workflows. Synthetic tests
 cover planning and lazy rendering; real-media GUI playback remains unverified.
-GUI treatments have one fixed beat-grid duration; partial source tails are
-excluded. Planning falls back to the largest supported smaller projective-
-plane treatment count when needed, uses a complete-pair BIBD for all selected
-treatments, and rejects fewer than three full windows. The design preview
-reports the requested and actual support designs, while candidate rows use
-numbered source occurrences and minute/second offsets.
-The GUI uses the selected projective-plane size only to choose the starting
-treatment count; its actual support design pairs treatments with k=2. Every
-iterative candidate joins two whole parent sequences, doubling sequence
-length. The GUI has one row per candidate and keeps only candidates explicitly
+The GUI detects one project media type, then lets the user select any number
+of independently sized windows on audio waveforms or video thumbnail timelines.
+Whole-beat snapping and free resizing are available. At least three selected
+windows define v; the review uses a complete-pair BIBD with k=2 and lambda=1.
+Candidate rows use source numbers and minute/second boundaries, and unselected
+sources are omitted from the displayed inventory. Every iterative candidate
+joins two whole parent sequences, doubling their original segment count, not
+necessarily their duration. The GUI has one row per candidate and keeps only candidates explicitly
 marked good; the CLI comparison workflow remains independent. With fewer than
 10 source files, both orders of each treatment pair are included at every
 level; otherwise the GUI keeps fixed order.
@@ -33,15 +31,15 @@ level; otherwise the GUI keeps fixed order.
    metadata, duration probing, and deterministic clip manifests.
 3. **Safe proxy rendering** — streaming FFmpeg pipelines, resource guards,
    lazy rendering/cache eviction, and synthetic media fixtures.
-4. **Planning-first UI** — detect/confirm BPM, bound beat subdivisions,
-   calculate virtual segments, and show BIBD/candidate previews
+4. **Planning and editing UI** — detect/confirm BPM, visually select
+   multiple variable-length source windows, and show derived BIBD parameters
    before rendering media.
 5. **On-demand GUI review** — encode only the selected candidate, play it in
    the embedded player, and persist only explicit good judgments. Unmarked
    candidates are excluded. The separate CLI retains A/B review and ranking.
 6. **Iterative sequence growth** — build each next pairwise BIBD from distinct
    ordered sequences marked good, joining two full parent sequences per
-   candidate while retaining the original BPM/subdivision. When both orders
+   candidate while retaining the original project BPM. When both orders
    are enabled and two parents remain, review both orders in a terminal
    two-parent stage, which is not a BIBD. Otherwise join them in fixed order.
 7. **Finish review** — show good sequences as an in-memory collection or exit

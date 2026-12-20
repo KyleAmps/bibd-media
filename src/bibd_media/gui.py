@@ -13,8 +13,9 @@ from bibd_media.catalog import Catalog
 from bibd_media.config import load_config, nested
 from bibd_media.ffmpeg import missing_ffmpeg_tools, subprocess_creation_flags
 from bibd_media.memory import minimum_free_ram_mb_for_media_type
+from bibd_media.media_preview import audio_waveform, video_thumbnails
 from bibd_media.planning import (
-    create_beat_grid_design,
+    create_selected_segment_design,
     create_sequence_refinement_design,
     summarize_candidate_segments,
 )
@@ -25,11 +26,13 @@ from bibd_media.virtual_render import VirtualSegmentRenderer
 try:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
+    from bibd_media.segment_editor import SegmentEditor
 except ImportError:
     tk = None
     filedialog = None
     messagebox = None
     ttk = None
+    SegmentEditor = None
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = PROJECT_ROOT / "configs" / "example.yaml"
@@ -53,6 +56,14 @@ def _time_label(seconds):
     return "{:02d}:{:02d}".format(minutes, remainder)
 
 
+def _segment_time_label(seconds):
+    centiseconds = max(0, round(float(seconds) * 100))
+    minutes, remainder = divmod(centiseconds, 6000)
+    whole, fraction = divmod(remainder, 100)
+    suffix = ".{:02d}".format(fraction) if fraction else ""
+    return "{:02d}:{:02d}{}".format(minutes, whole, suffix)
+
+
 def _elapsed_label(seconds):
     elapsed = max(0, int(seconds))
     return "{}m {:02d}s".format(elapsed // 60, elapsed % 60)
@@ -71,22 +82,41 @@ def _candidate_page(rows, page_index, page_size=CANDIDATE_PAGE_SIZE):
 
 def _sequence_label(segments, source_aliases):
     return "; ".join(
-        "{}. {} — {}".format(
-            index,
+        "{} — {}–{}".format(
             source_aliases[segment["media_id"]],
-            _time_label(segment["start_seconds"]),
+            _segment_time_label(segment["start_seconds"]),
+            _segment_time_label(
+                segment["start_seconds"] + segment["duration_seconds"]
+            ),
         )
-        for index, segment in enumerate(segments, start=1)
+        for segment in segments
     )
+
+
+def _source_numbers(plan_details):
+    return {
+        source["media_id"]: "{:02d}".format(index)
+        for index, source in enumerate(plan_details["sources"], start=1)
+    }
+
+
+def _source_inventory_lines(plan_details):
+    numbers = _source_numbers(plan_details)
+    return [
+        "Source {} - {}: {} segment(s) selected".format(
+            numbers[source["media_id"]],
+            Path(source["path"]).name,
+            len(source["selected_ordinals"]),
+        )
+        for source in plan_details["sources"]
+        if source["selected_ordinals"]
+    ]
 
 
 def _candidate_rows(catalog, design_id, plan_details):
     candidates = catalog.list_candidate_review_rows(design_id)
     descriptions = summarize_candidate_segments(catalog, candidates)
-    source_aliases = {
-        source["media_id"]: "Source {:02d}".format(index)
-        for index, source in enumerate(plan_details["sources"], start=1)
-    }
+    source_aliases = _source_numbers(plan_details)
     rows = []
     for index, candidate in enumerate(candidates, start=1):
         candidate_id = candidate["candidate_id"]
@@ -105,10 +135,7 @@ def _candidate_label(catalog, candidate, plan_details):
     description = summarize_candidate_segments(catalog, [candidate])[
         candidate["candidate_id"]
     ]
-    source_aliases = {
-        source["media_id"]: "Source {:02d}".format(index)
-        for index, source in enumerate(plan_details["sources"], start=1)
-    }
+    source_aliases = _source_numbers(plan_details)
     return _sequence_label(description, source_aliases)
 
 
@@ -137,6 +164,10 @@ class MediaPlanGUI:
         self.pending_detection = None
         self.pending_source_directory = None
         self.pending_media_type = None
+        self.editor_sources = []
+        self.editor_detection = None
+        self.editor_bpm = None
+        self.confirmed_selections = []
         self.plan_id = None
         self.design_id = None
         self.candidates = {}
@@ -157,18 +188,14 @@ class MediaPlanGUI:
         self.vlc_surface = None
 
         self.path_var = tk.StringVar()
-        self.media_type_var = tk.StringVar(value="audio")
+        self.media_type_var = tk.StringVar(value="auto")
         self.bpm_var = tk.StringVar()
-        self.detection_seconds_var = tk.StringVar(value="12")
-        self.subdivision_var = tk.StringVar(value="4")
-        self.units_var = tk.StringVar(value="16")
-        self.plane_order_var = tk.StringVar(value="2")
         self.ordering_var = tk.StringVar(value="fixed")
         self.status_var = tk.StringVar(value="Choose a project folder.")
         self.bpm_note_var = tk.StringVar(
             value=(
                 "Enter and confirm a BPM, or scan the folder to detect one "
-                "and build a new plan."
+                "and prepare the segment editor."
             )
         )
         self.player_status_var = tk.StringVar(
@@ -205,22 +232,17 @@ class MediaPlanGUI:
 
         self.notebook = ttk.Notebook(main)
         self.plan_tab = ttk.Frame(self.notebook, padding=6)
+        self.edit_tab = ttk.Frame(self.notebook, padding=6)
         self.review_tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(self.plan_tab, text="1. Plan")
-        self.notebook.add(self.review_tab, text="2. Review")
+        self.notebook.add(self.edit_tab, text="2. Edit")
+        self.notebook.add(self.review_tab, text="3. Review")
+        self.notebook.tab(self.edit_tab, state="disabled")
         self.notebook.tab(self.review_tab, state="disabled")
         self.notebook.pack(fill="both", expand=True)
 
-        self.plan_split = ttk.Panedwindow(
-            self.plan_tab, orient="vertical"
-        )
-        self.plan_split.pack(fill="both", expand=True)
-        inputs = ttk.Frame(self.plan_split)
-        self.plan_preview_panel = ttk.LabelFrame(
-            self.plan_split, text="Design preview", padding=8
-        )
-        self.plan_split.add(inputs, weight=2)
-        self.plan_split.add(self.plan_preview_panel, weight=3)
+        inputs = ttk.Frame(self.plan_tab)
+        inputs.pack(fill="x")
 
         source = ttk.LabelFrame(inputs, text="Project sources", padding=8)
         source.pack(fill="x")
@@ -231,22 +253,10 @@ class MediaPlanGUI:
             source, text="Browse…", command=self._browse
         )
         self.browse_button.grid(row=1, column=1, sticky="ew")
-        ttk.Label(source, text="Media").grid(row=0, column=2, padx=(10, 4))
-        self.media_type_box = ttk.Combobox(
-            source,
-            textvariable=self.media_type_var,
-            values=("audio", "video"),
-            state="readonly",
-            width=9,
-        )
-        self.media_type_box.grid(row=1, column=2, padx=(10, 4))
-        self.media_type_box.bind(
-            "<<ComboboxSelected>>", self._media_type_changed
-        )
         source.columnconfigure(0, weight=1)
 
         settings = ttk.LabelFrame(
-            inputs, text="Beat grid and BIBD settings", padding=8
+            inputs, text="Project BPM", padding=8
         )
         settings.pack(fill="x", pady=(8, 0))
         ttk.Label(settings, text="Project BPM (blank = detect)").grid(
@@ -255,62 +265,18 @@ class MediaPlanGUI:
         ttk.Entry(settings, textvariable=self.bpm_var, width=12).grid(
             row=1, column=0, sticky="w", padx=(0, 12)
         )
-        ttk.Label(settings, text="Subdivisions / beat").grid(
-            row=0, column=1, sticky="w"
-        )
-        ttk.Combobox(
-            settings,
-            textvariable=self.subdivision_var,
-            values=("1", "2", "4", "8"),
-            state="readonly",
-            width=9,
-        ).grid(row=1, column=1, sticky="w", padx=(0, 12))
-        ttk.Label(settings, text="Grid units / segment").grid(
-            row=0, column=2, sticky="w"
-        )
-        ttk.Spinbox(
-            settings, from_=1, to=64, textvariable=self.units_var, width=8
-        ).grid(row=1, column=2, sticky="w", padx=(0, 12))
-        ttk.Label(settings, text="Starting size (q)").grid(
-            row=0, column=3, sticky="w"
-        )
-        self.plane_order_box = ttk.Combobox(
-            settings,
-            textvariable=self.plane_order_var,
-            values=("2", "3", "4", "5"),
-            state="readonly",
-            width=6,
-        )
-        self.plane_order_box.grid(row=1, column=3, sticky="w", padx=(0, 12))
-        ttk.Label(settings, text="Sequence order").grid(
-            row=0, column=4, sticky="w"
-        )
-        ttk.Label(
-            settings,
-            text="Automatic",
-        ).grid(row=1, column=4, sticky="w", padx=(0, 12))
-        ttk.Label(settings, text="BPM scan (sec)").grid(
-            row=0, column=5, sticky="w"
-        )
-        ttk.Combobox(
-            settings,
-            textvariable=self.detection_seconds_var,
-            values=("8", "12", "15"),
-            state="readonly",
-            width=7,
-        ).grid(row=1, column=5, sticky="w", padx=(0, 12))
         self.analyze_button = ttk.Button(
             settings, text="Scan folder / detect BPM",
             command=self._start_analysis,
         )
-        self.analyze_button.grid(row=1, column=6, sticky="ew")
+        self.analyze_button.grid(row=1, column=1, sticky="ew")
         self.confirm_button = ttk.Button(
             settings,
-            text="Confirm BPM and build preview",
+            text="Confirm BPM and edit segments",
             command=self._confirm_bpm,
             state="disabled",
         )
-        self.confirm_button.grid(row=1, column=7, padx=(8, 0), sticky="ew")
+        self.confirm_button.grid(row=1, column=2, padx=(8, 0), sticky="ew")
 
         ttk.Label(
             inputs, textvariable=self.bpm_note_var, wraplength=1000
@@ -324,14 +290,38 @@ class MediaPlanGUI:
         )
         self.progress.pack(fill="x", pady=(0, 7))
 
-        preview_body = ttk.Frame(self.plan_preview_panel)
-        preview_body.pack(fill="both", expand=True)
+        self.segment_editor = SegmentEditor(
+            self.edit_tab, on_changed=self._segments_changed
+        )
+        self.segment_editor.pack(fill="both", expand=True)
+        self.confirm_segments_button = ttk.Button(
+            self.edit_tab, text="Confirm selected segments",
+            command=self._confirm_segments,
+        )
+        self.confirm_segments_button.pack(anchor="e", pady=(5, 0))
+
+        review_settings = ttk.LabelFrame(
+            self.review_tab, text="BIBD parameters", padding=6
+        )
+        review_settings.pack(fill="x", pady=(0, 5))
+        self.review_parameters_var = tk.StringVar(value="No segments selected.")
+        ttk.Label(
+            review_settings, textvariable=self.review_parameters_var
+        ).pack(side="left", fill="x", expand=True)
+        self.build_review_button = ttk.Button(
+            review_settings, text="Confirm parameters and build table",
+            command=self._build_review, state="disabled",
+        )
+        self.build_review_button.pack(side="right")
+
+        preview_body = ttk.Frame(self.review_tab)
+        preview_body.pack(fill="x")
         preview_body.rowconfigure(0, weight=1)
         preview_body.columnconfigure(0, weight=1)
         self.design_preview = tk.Text(
             preview_body,
             wrap="word",
-            height=12,
+            height=4,
             state="disabled",
             padx=8,
             pady=8,
@@ -354,13 +344,7 @@ class MediaPlanGUI:
         self.design_preview.tag_configure(
             "body", font=("Segoe UI", 9), spacing3=8
         )
-        self._set_design_preview([
-            (
-                "Design not created",
-                "Detect BPM or confirm a manual BPM to build the "
-                "BIBD preview.",
-            ),
-        ])
+        self._set_design_preview([("Design not created", "Confirm the selected segments.")])
 
         self.review_split = ttk.Panedwindow(
             self.review_tab, orient="horizontal"
@@ -464,7 +448,7 @@ class MediaPlanGUI:
             height=15,
         )
         self.table.heading("number", text="#")
-        self.table.heading("sequence", text="Sequence (sources at MM:SS)")
+        self.table.heading("sequence", text="Sequence (source, start–end)")
         self.table.heading("result", text="Decision")
         self.table.column("number", width=48, stretch=False, anchor="center")
         self.table.column("sequence", width=340, minwidth=150)
@@ -491,13 +475,6 @@ class MediaPlanGUI:
             self.design_preview.insert("end", heading + "\n", "section")
             self.design_preview.insert("end", paragraph + "\n\n", "body")
         self.design_preview.configure(state="disabled")
-
-    def _media_type_changed(self, _event=None):
-        orders = ("2", "3", "4") if self.media_type_var.get() == "video" \
-            else ("2", "3", "4", "5")
-        self.plane_order_box.configure(values=orders)
-        if self.plane_order_var.get() not in orders:
-            self.plane_order_var.set("2")
 
     def _update_bpm_controls(self, *_args):
         if not hasattr(self, "confirm_button"):
@@ -544,7 +521,7 @@ class MediaPlanGUI:
         self._set_design_preview([
             (
                 "Design not created",
-                "Detect BPM or confirm a manual BPM to start a new design.",
+                "Confirm selected segments to start a new design.",
             ),
         ])
 
@@ -558,15 +535,9 @@ class MediaPlanGUI:
                 "Choose a folder", "Enter or browse to an existing media folder."
             )
             return
-        try:
-            analysis_seconds = int(self.detection_seconds_var.get())
-        except ValueError:
-            messagebox.showerror(
-                "Invalid BPM scan",
-                "Scan duration must be selected.",
-            )
-            return
         self._reset_review()
+        self.notebook.tab(self.edit_tab, state="disabled")
+        self.editor_sources = []
         self.pending_sources = None
         self.pending_detection = None
         self.pending_source_directory = None
@@ -574,9 +545,9 @@ class MediaPlanGUI:
         self._start_worker(
             self._analyze_sources,
             directory.resolve(),
-            self.media_type_var.get(),
+            "auto",
             None,
-            analysis_seconds,
+            12,
         )
 
     def _confirm_bpm(self):
@@ -591,51 +562,130 @@ class MediaPlanGUI:
             return
         try:
             bpm = float(self.bpm_var.get().strip())
-            subdivisions = int(self.subdivision_var.get())
-            units = int(self.units_var.get())
-            plane_order = int(self.plane_order_var.get())
-            segment_duration_seconds(bpm, subdivisions, units)
+            segment_duration_seconds(bpm, 1, 4)
         except (TypeError, ValueError) as error:
             messagebox.showerror("Invalid beat-grid settings", str(error))
             return
-        media_type = self.media_type_var.get()
         sources_match = bool(
             self.pending_sources
             and self.pending_source_directory
             == str(directory.resolve())
-            and self.pending_media_type == media_type
         )
         self._reset_review()
         if sources_match:
-            detection = self.pending_detection or {}
-            self._start_worker(
-                self._build_plan,
-                self.pending_sources,
-                media_type,
-                bpm,
-                subdivisions,
-                units,
-                plane_order,
-                self.ordering_var.get(),
-                detection.get("media_id"),
-                detection.get("bpm"),
-                detection.get("score"),
+            self._prepare_editor(
+                self.pending_sources, self.pending_media_type, bpm,
+                self.pending_detection,
             )
             return
         self.pending_sources = None
         self.pending_detection = None
         self.pending_source_directory = None
         self.pending_media_type = None
-        self._start_worker(
-            self._build_manual_plan_from_directory,
-            directory.resolve(),
-            media_type,
-            bpm,
-            subdivisions,
-            units,
-            plane_order,
-            self.ordering_var.get(),
+        self.notebook.tab(self.edit_tab, state="disabled")
+        self.editor_sources = []
+        self._start_worker(self._analyze_sources, directory.resolve(), "auto", bpm, 12)
+
+    def _prepare_editor(self, sources, media_type, bpm, detection):
+        self.editor_sources = sources
+        self.editor_detection = detection
+        self.editor_bpm = bpm
+        self.confirmed_selections = []
+        self.media_type_var.set(media_type)
+        self.segment_editor.set_sources(sources, bpm)
+        self.notebook.tab(self.edit_tab, state="normal")
+        self.notebook.select(self.edit_tab)
+        self._start_worker(self._load_editor_previews, sources, media_type)
+
+    def _load_editor_previews(self, sources, media_type):
+        for index, source in enumerate(sources, 1):
+            self._emit({
+                "kind": "stage",
+                "text": "Preparing timeline {}/{}".format(index, len(sources)),
+            })
+            try:
+                preview = (
+                    audio_waveform(source["path"], source["duration_seconds"])
+                    if media_type == "audio"
+                    else video_thumbnails(
+                        source["path"], source["duration_seconds"]
+                    )
+                )
+                self._emit({
+                    "kind": "editor_preview", "media_id": source["media_id"],
+                    "media_type": media_type, "preview": preview,
+                })
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                self._emit({
+                    "kind": "editor_preview_error", "media_id": source["media_id"],
+                    "error": str(error),
+                })
+        self._emit({"kind": "editor_ready"})
+
+    def _segments_changed(self):
+        self.confirmed_selections = []
+        self._reset_review()
+        self.build_review_button.configure(state="disabled")
+        self.review_parameters_var.set("Confirm selected segments to calculate parameters.")
+
+    def _confirm_segments(self):
+        if self.busy:
+            return
+        selections = self.segment_editor.get_selections()
+        count = len(selections)
+        if count < 3:
+            messagebox.showerror(
+                "Select more segments", "Select at least three segments for a BIBD."
+            )
+            return
+        self.confirmed_selections = selections
+        blocks = count * (count - 1) // 2
+        mode = "all_permutations" if len(self.editor_sources) < 10 else "fixed"
+        candidates = blocks * (2 if mode == "all_permutations" else 1)
+        self.review_parameters_var.set(
+            "v={}  b={}  r={}  k=2  lambda=1; {} candidates ({})".format(
+                count, blocks, count - 1, candidates, mode
+            )
         )
+        self.build_review_button.configure(state="normal")
+        self.notebook.tab(self.review_tab, state="normal")
+        self.notebook.select(self.review_tab)
+
+    def _build_review(self):
+        if self.busy or not self.confirmed_selections:
+            return
+        self._start_worker(
+            self._build_selected_plan, list(self.editor_sources),
+            self.media_type_var.get(), self.editor_bpm,
+            list(self.confirmed_selections), self.editor_detection,
+        )
+
+    def _build_selected_plan(self, sources, media_type, bpm, selections, detection):
+        try:
+            self._emit({"kind": "stage", "text": "Building the selected-segment BIBD"})
+            catalog = Catalog(self.database)
+            registered = [
+                catalog.get_media_file(source["media_id"]) for source in sources
+            ]
+            mode = "all_permutations" if len(sources) < 10 else "fixed"
+            plan = create_selected_segment_design(
+                catalog, registered, media_type, bpm, selections,
+                ordering_mode=mode,
+                detected_bpm=(detection or {}).get("bpm"),
+                detection_score=(detection or {}).get("score"),
+                proxy_path=str(self.proxy_folder),
+            )
+            plan_details = catalog.get_beat_grid_plan(plan["plan_id"])
+            candidates, rows = _candidate_rows(catalog, plan["design_id"], plan_details)
+            self._emit({
+                "kind": "plan_ready", "plan": plan, "plan_details": plan_details,
+                "rows": rows, "candidate_count": len(candidates),
+            })
+        except (
+            GuiRunError, OSError, RuntimeError, ValueError, KeyError,
+            sqlite3.Error, subprocess.SubprocessError,
+        ) as error:
+            self._emit({"kind": "error", "text": str(error)})
 
     def _start_worker(self, target, *args, require_ffmpeg=True):
         if self.busy:
@@ -659,6 +709,10 @@ class MediaPlanGUI:
         self.current_progress_detail = ""
         self.analyze_button.configure(state="disabled")
         self.confirm_button.configure(state="disabled")
+        if hasattr(self, "confirm_segments_button"):
+            self.confirm_segments_button.configure(state="disabled")
+        if hasattr(self, "build_review_button"):
+            self.build_review_button.configure(state="disabled")
         self.refine_button.configure(state="disabled")
         self.finish_button.configure(state="disabled")
         if hasattr(self, "play_final_button"):
@@ -716,6 +770,12 @@ class MediaPlanGUI:
         sources = result["ingested"]
         if not sources:
             raise GuiRunError("No supported source files were found.")
+        types = {source["media_type"] for source in sources}
+        if len(types) != 1:
+            raise GuiRunError(
+                "The folder contains both audio and video files. "
+                "Use one media type per project."
+            )
         return sources, result.get("skipped", [])
 
     def _analyze_sources(
@@ -726,17 +786,19 @@ class MediaPlanGUI:
             sources, skipped = self._ingest_sources(
                 directory, media_type
             )
+            media_type = sources[0]["media_type"]
             detection = None
             if manual_bpm is None:
                 self._emit({
                     "kind": "stage",
                     "text": (
-                        "Estimating BPM from up to three files "
+                        "Estimating BPM from up to 20 files "
                         "({} seconds each)".format(analysis_seconds)
                     ),
                 })
                 detection = detect_bpm_from_first_sources(
-                    sources[:3], analysis_seconds=analysis_seconds
+                    sources, maximum_sources=20,
+                    analysis_seconds=analysis_seconds,
                 )
             self._emit({
                 "kind": "bpm_confirmation",
@@ -746,101 +808,6 @@ class MediaPlanGUI:
                 "skipped": skipped,
                 "source_directory": str(Path(directory).resolve()),
                 "media_type": media_type,
-            })
-        except (
-            GuiRunError, OSError, RuntimeError, ValueError, KeyError,
-            sqlite3.Error, subprocess.SubprocessError,
-        ) as error:
-            self._emit({"kind": "error", "text": str(error)})
-
-    def _build_manual_plan_from_directory(
-        self,
-        directory,
-        media_type,
-        bpm,
-        subdivisions,
-        units,
-        plane_order,
-        ordering_mode,
-    ):
-        try:
-            self._emit({
-                "kind": "stage",
-                "text": "Registering sources for the manually confirmed BPM",
-            })
-            sources, _skipped = self._ingest_sources(
-                directory, media_type
-            )
-            self._build_plan(
-                sources,
-                media_type,
-                bpm,
-                subdivisions,
-                units,
-                plane_order,
-                ordering_mode,
-                None,
-                None,
-                None,
-            )
-        except (
-            GuiRunError, OSError, RuntimeError, ValueError, KeyError,
-            sqlite3.Error, subprocess.SubprocessError,
-        ) as error:
-            self._emit({"kind": "error", "text": str(error)})
-
-    def _build_plan(
-        self,
-        sources,
-        media_type,
-        bpm,
-        subdivisions,
-        units,
-        plane_order,
-        ordering_mode,
-        detected_media_id,
-        detected_bpm,
-        detection_score,
-    ):
-        try:
-            self._emit({
-                "kind": "stage",
-                "text": "Calculating virtual segments and BIBD",
-            })
-            catalog = Catalog(self.database)
-            registered = [
-                catalog.get_media_file(source["media_id"])
-                for source in sources
-            ]
-            ordering_mode = (
-                "all_permutations" if len(registered) < 10 else "fixed"
-            )
-            plan = create_beat_grid_design(
-                catalog,
-                registered,
-                media_type,
-                bpm,
-                subdivisions,
-                units,
-                plane_order=plane_order,
-                ordering_mode=ordering_mode,
-                detected_media_id=detected_media_id,
-                detected_bpm=detected_bpm,
-                detection_score=detection_score,
-                proxy_path=str(self.proxy_folder),
-            )
-            plan_details = catalog.get_beat_grid_plan(plan["plan_id"])
-            candidates, rows = _candidate_rows(
-                catalog,
-                plan["design_id"],
-                plan_details,
-            )
-            self._emit({
-                "kind": "plan_ready",
-                "plan": plan,
-                "plan_details": plan_details,
-                "rows": rows,
-                "candidate_count": len(candidates),
             })
         except (
             GuiRunError, OSError, RuntimeError, ValueError, KeyError,
@@ -988,6 +955,17 @@ class MediaPlanGUI:
 
     def _handle_event(self, event):
         kind = event["kind"]
+        if kind in (
+            "editor_ready", "bpm_confirmation", "plan_ready",
+            "refinement_ready", "refinement_complete", "candidate_ready",
+            "sequence_preview_ready", "error",
+        ):
+            if hasattr(self, "confirm_segments_button"):
+                self.confirm_segments_button.configure(state="normal")
+            if hasattr(self, "build_review_button"):
+                self.build_review_button.configure(
+                    state="normal" if self.confirmed_selections else "disabled"
+                )
         if kind == "stage":
             self.current_stage = event["text"]
             self.status_var.set(self.current_stage)
@@ -1019,6 +997,21 @@ class MediaPlanGUI:
                     elapsed,
                 )
             )
+        elif kind == "editor_preview":
+            try:
+                self.segment_editor.set_preview(
+                    event["media_id"], event["media_type"], event["preview"]
+                )
+            except tk.TclError as error:
+                self.segment_editor.set_preview_error(event["media_id"], str(error))
+        elif kind == "editor_preview_error":
+            self.segment_editor.set_preview_error(event["media_id"], event["error"])
+        elif kind == "editor_ready":
+            self.busy = False
+            self.progress.stop()
+            self.analyze_button.configure(state="normal")
+            self._update_bpm_controls()
+            self.status_var.set("Select segments on the timelines, then confirm.")
         elif kind == "bpm_confirmation":
             self.busy = False
             self.progress.stop()
@@ -1029,40 +1022,36 @@ class MediaPlanGUI:
             self.pending_source_directory = event["source_directory"]
             self.pending_media_type = event["media_type"]
             detection = event["detection"]
+            errors = [
+                "{}: {}".format(Path(attempt["path"]).name, attempt["error"])
+                for attempt in (detection or {}).get("attempts", [])
+                if attempt.get("error")
+            ]
             if event["manual_bpm"] is not None:
                 self.bpm_var.set(str(event["manual_bpm"]))
                 self.bpm_note_var.set(
-                    "BPM was supplied manually. Confirm it to create the plan."
+                    "BPM was supplied manually. Select segments in the Edit tab."
                 )
             elif detection and detection["bpm"] is not None:
                 self.bpm_var.set(str(detection["bpm"]))
-                source_name = Path(detection["path"]).name
-                alternatives = ", ".join(
-                    str(item["bpm"]) for item in detection["alternatives"]
-                )
                 note = (
-                    "Detected {:.1f} BPM from {} (periodicity score {}). "
-                    "Building a new plan; estimates can be half/double. "
-                    "Edit the BPM and confirm to rebuild if needed."
+                    "Detected {:.1f} BPM. Agreement confidence: {:.0%} "
+                    "({}/{} files within 4%); not a probability of accuracy. "
+                    "Preparing the editor; estimates can be half/double. "
+                    "Check or edit the BPM and confirm to restart if needed."
                 ).format(
-                    detection["bpm"], source_name, detection["score"]
+                    detection["bpm"], detection["score"],
+                    detection["agreeing_sources"], len(detection["attempts"]),
                 )
-                if alternatives:
-                    note += " Other tempo peaks: " + alternatives + " BPM."
+                if detection["usable_sources"] == 1:
+                    note += " Only one file produced a usable estimate."
+                if errors:
+                    note += " Scan issues: " + "; ".join(errors)
                 self.bpm_note_var.set(note)
             else:
                 self.bpm_var.set("")
-                errors = []
-                if detection:
-                    errors = [
-                        "{}: {}".format(
-                            Path(attempt["path"]).name, attempt["error"]
-                        )
-                        for attempt in detection["attempts"]
-                        if attempt.get("error")
-                    ]
                 note = (
-                    "No usable BPM was detected in the first three files. "
+                    "No usable BPM was detected in the scanned files. "
                     "Enter the project BPM manually and confirm."
                 )
                 if errors:
@@ -1073,12 +1062,13 @@ class MediaPlanGUI:
                 "{} media file(s) registered."
                 .format(len(self.pending_sources))
             )
-            if (
-                event["manual_bpm"] is None
-                and detection
-                and detection["bpm"] is not None
+            if event["manual_bpm"] is not None or (
+                detection and detection["bpm"] is not None
             ):
-                self._confirm_bpm()
+                self._prepare_editor(
+                    event["sources"], event["media_type"],
+                    float(self.bpm_var.get()), detection,
+                )
         elif kind == "plan_ready":
             self.busy = False
             self.progress.stop()
@@ -1111,47 +1101,28 @@ class MediaPlanGUI:
             details = event["plan_details"]
             design = event["plan"]
             parameters = design["parameters"]
-            source_counts = []
-            for index, source in enumerate(details["sources"], start=1):
-                selected_count = len(source["selected_ordinals"])
-                source_counts.append(
-                    "Source {:02d} - {}: {} available segments, {} selected"
-                    .format(
-                        index,
-                        Path(source["path"]).name,
-                        source["available_segments"],
-                        selected_count,
-                    )
-                )
+            source_counts = _source_inventory_lines(details)
             self._set_design_preview([
                 (
                     "Plan overview",
                     (
-                        "Plan {} uses BPM {:.1f}, {} subdivisions per beat, "
-                        "and {:.3f}-second virtual segments."
+                        "Plan {} uses BPM {:.1f} and {} selected segments. "
+                        "Segment lengths may differ."
                     ).format(
                         design["plan_id"][:8],
                         details["plan"]["bpm"],
-                        details["plan"]["subdivisions_per_beat"],
-                        design["segment_duration_seconds"],
+                        design["selected_segment_count"],
                     ),
                 ),
                 (
                     "Balanced incomplete block design",
                     (
                         "{} uses v={} treatments, b={} blocks, r={} "
-                        "replications, block size k={}, and lambda={}. "
-                        "{} complete equal-length segments are available; "
-                        "{} are selected. The starting treatment target was "
-                        "based on {} (v={})."
+                        "replications, block size k={}, and lambda={}."
                     ).format(
                         design["support_design"],
                         parameters["v"], parameters["b"], parameters["r"],
                         parameters["k"], parameters["lambda"],
-                        design["total_available_segments"],
-                        design["selected_segment_count"],
-                        design["requested_support_design"],
-                        design["requested_treatment_count"],
                     ),
                 ),
                 (
@@ -1178,16 +1149,6 @@ class MediaPlanGUI:
                             "this support design."
                         )
                     ),
-                ),
-                (
-                    "Equal-duration segments",
-                    (
-                        "Every treatment uses the same {:.3f}-second "
-                        "beat-grid window. Incomplete tails are excluded. "
-                        "When the requested design exceeds the available "
-                        "full windows, the largest supported smaller design "
-                        "is selected automatically."
-                    ).format(design["segment_duration_seconds"]),
                 ),
                 (
                     "Source inventory",

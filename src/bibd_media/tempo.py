@@ -1,11 +1,13 @@
 """Streaming, local onset-envelope tempo estimates for user confirmation."""
 
 import math
+import statistics
 import struct
 
 from bibd_media.ffmpeg import iter_pcm_chunks
 
 MIN_TEMPO_PERIODICITY_SCORE = 0.15
+TEMPO_AGREEMENT_TOLERANCE = 0.04
 
 
 class TempoDetectionError(ValueError):
@@ -95,7 +97,7 @@ def estimate_bpm_from_envelope(
 def estimate_bpm_from_file(
     path,
     sample_rate=8000,
-    frame_rate=50,
+    frame_rate=100,
     seconds=15,
     threads=2,
 ):
@@ -128,11 +130,12 @@ def estimate_bpm_from_file(
 
 
 def detect_bpm_from_first_sources(
-    media_files, maximum_sources=3, analysis_seconds=15
+    media_files, maximum_sources=20, analysis_seconds=15
 ):
     attempts = []
+    estimates = []
     for media in list(media_files)[:maximum_sources]:
-        if not media.get("channels"):
+        if not media["has_audio"]:
             attempts.append({
                 "media_id": media["media_id"],
                 "path": media["path"],
@@ -163,12 +166,24 @@ def detect_bpm_from_first_sources(
                 )
             )
             continue
-        return {
-            "media_id": media["media_id"],
-            "path": media["path"],
-            "bpm": candidates[0]["bpm"],
-            "score": candidates[0]["score"],
-            "alternatives": candidates[1:],
-            "attempts": attempts,
-        }
-    return {"bpm": None, "attempts": attempts}
+        estimates.append(candidates[0]["bpm"])
+
+    if not estimates:
+        return {"bpm": None, "attempts": attempts}
+
+    ordered = sorted(estimates)
+    largest_group = []
+    for index, lower in enumerate(ordered):
+        group = [
+            bpm for bpm in ordered[index:]
+            if bpm <= lower * (1 + TEMPO_AGREEMENT_TOLERANCE)
+        ]
+        if len(group) > len(largest_group):
+            largest_group = group
+    return {
+        "bpm": round(statistics.median(largest_group), 1),
+        "score": len(largest_group) / len(attempts),
+        "agreeing_sources": len(largest_group),
+        "usable_sources": len(estimates),
+        "attempts": attempts,
+    }

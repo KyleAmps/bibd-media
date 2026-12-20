@@ -190,7 +190,7 @@ def test_ingest_recursively_accepts_more_than_seven_files(
             "width": None,
             "height": None,
             "sample_rate": 48000,
-            "channels": 1,
+            "channels": None if path.name == "track-0.wav" else 1,
             "streams": [{"codec_type": "audio"}],
         }
 
@@ -206,6 +206,7 @@ def test_ingest_recursively_accepts_more_than_seven_files(
     assert result["discovered"] == 11
     assert len(result["ingested"]) == 10
     assert len(result["skipped"]) == 1
+    assert all(item["has_audio"] for item in result["ingested"])
     assert len(Catalog(database).list_media_files("audio")) == 10
     assert {Path(item["path"]) for item in result["ingested"]} == set(paths)
     assert [Path(item["path"]) for item in result["ingested"]] == sorted(

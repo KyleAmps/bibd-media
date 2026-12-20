@@ -1,9 +1,10 @@
 """Build persisted BIBD plans over virtual beat-aligned media segments."""
 
 from itertools import combinations
+import math
 import uuid
 
-from bibd_media.bibd import generate_projective_plane, validate_blocks
+from bibd_media.bibd import validate_blocks
 from bibd_media.design import iter_candidates
 from bibd_media.memory import assert_proxy_storage_budget
 from bibd_media.ordering import (
@@ -27,6 +28,98 @@ def _pairwise_support(treatment_count):
     return {"parameters": parameters, "blocks": blocks}
 
 
+def create_selected_segment_design(
+    catalog, media_files, media_type, bpm, selections,
+    ordering_mode="fixed", detected_bpm=None, detection_score=None,
+    proxy_path="data/proxies",
+):
+    """Persist user-selected windows and build their complete-pair design."""
+    segment_duration_seconds(bpm, 1, 4)
+    if len(selections) < 3:
+        raise ValueError("select at least three segments for a BIBD")
+    sources_by_id = {source["media_id"]: source for source in media_files}
+    if len(sources_by_id) != len(media_files) or any(
+        source["media_type"] != media_type for source in media_files
+    ):
+        raise ValueError("all sources must have the same registered media type")
+    plan_id = uuid.uuid4().hex
+    segments = []
+    ordinals = {media_id: [] for media_id in sources_by_id}
+    for selection in selections:
+        media_id = selection["media_id"]
+        if media_id not in sources_by_id:
+            raise ValueError("a selected segment has an unknown source")
+        start = float(selection["start_seconds"])
+        end = float(selection["end_seconds"])
+        if (
+            not math.isfinite(start) or not math.isfinite(end)
+            or start < 0 or end <= start
+            or end > sources_by_id[media_id]["duration_seconds"]
+        ):
+            raise ValueError("selected segment boundaries are outside the source")
+        ordinal = len(ordinals[media_id])
+        ordinals[media_id].append(ordinal)
+        segments.append({
+            "segment_id": uuid.uuid4().hex,
+            "media_id": media_id,
+            "ordinal": ordinal,
+            "start_seconds": start,
+            "duration_seconds": end - start,
+        })
+
+    count = len(segments)
+    orderings = list(generate_orderings(2, mode=ordering_mode))
+    resolution = count * (count - 1) // 2 * len(orderings)
+    durations = sorted(
+        (segment["duration_seconds"] for segment in segments), reverse=True
+    )
+    storage_estimate = assert_proxy_storage_budget(
+        proxy_path, resolution, media_type, durations[0] + durations[1]
+    )
+    support = _pairwise_support(count)
+    selected_ids = [segment["segment_id"] for segment in segments]
+    catalog.create_beat_grid_plan(
+        media_type=media_type, bpm=bpm, subdivisions_per_beat=1,
+        units_per_segment=4, beats_per_bar=4,
+        segment_duration_seconds=segment_duration_seconds(bpm, 1, 4),
+        offset_seconds=0, segments=segments, plan_id=plan_id,
+        sources=[
+            {
+                "media_id": source["media_id"],
+                "available_segments": len(ordinals[source["media_id"]]),
+                "selected_ordinals": ordinals[source["media_id"]],
+            }
+            for source in media_files
+        ],
+        detected_bpm=detected_bpm, detection_score=detection_score,
+    )
+    design_id = uuid.uuid4().hex
+
+    def candidate_stream():
+        return iter_candidates(
+            support["blocks"], selected_ids, order_mode=ordering_mode,
+            max_candidates=resolution, id_prefix=design_id,
+        )
+
+    coverage = ordered_pair_coverage(
+        candidate.clip_ids for candidate in candidate_stream()
+    )
+    catalog.create_virtual_design(
+        media_type, support["parameters"], ordering_mode, resolution,
+        3 * resolution, support["blocks"], candidate_stream(), plan_id,
+        selected_ids, design_id=design_id,
+    )
+    return {
+        "plan_id": plan_id, "design_id": design_id,
+        "parameters": support["parameters"],
+        "support_design": "complete-pair BIBD",
+        "selected_segment_count": count,
+        "candidate_count": resolution, "candidate_review_count": resolution,
+        "order_mode": ordering_mode, "ordered_pair_coverage": coverage,
+        "proxy_storage_estimate": storage_estimate,
+    }
+
+
 def create_beat_grid_design(
     catalog,
     media_files,
@@ -34,14 +127,27 @@ def create_beat_grid_design(
     bpm,
     subdivisions_per_beat,
     units_per_segment,
-    plane_order=2,
+    treatment_count=7,
     ordering_mode="fixed",
     offset_seconds=0.0,
     detected_media_id=None,
     detected_bpm=None,
     detection_score=None,
     proxy_path="data/proxies",
+    beats_per_bar=4,
 ):
+    if (
+        not isinstance(treatment_count, int)
+        or isinstance(treatment_count, bool)
+        or treatment_count < 3
+    ):
+        raise ValueError("the requested treatment count v must be at least 3")
+    if (
+        not isinstance(beats_per_bar, int)
+        or isinstance(beats_per_bar, bool)
+        or beats_per_bar < 1
+    ):
+        raise ValueError("beats per bar must be a positive integer")
     segment_seconds = segment_duration_seconds(
         bpm, subdivisions_per_beat, units_per_segment
     )
@@ -52,30 +158,7 @@ def create_beat_grid_design(
         for media in media_files
     }
     total_available = sum(available_counts.values())
-    requested_support = generate_projective_plane(plane_order)
-    requested_treatment_count = requested_support["parameters"]["v"]
-    requested_support_name = "PG(2,{})".format(plane_order)
-    selected_treatment_count = None
-
-    if total_available >= requested_treatment_count:
-        selected_treatment_count = requested_treatment_count
-    elif total_available >= 7:
-        maximum_plane_order = 4 if media_type == "video" else 5
-        for effective_order in range(
-            min(plane_order, maximum_plane_order), 1, -1
-        ):
-            candidate_support = generate_projective_plane(effective_order)
-            if (
-                candidate_support["parameters"]["v"] <= total_available
-            ):
-                selected_treatment_count = candidate_support[
-                    "parameters"
-                ]["v"]
-                break
-
-    if selected_treatment_count is None and 3 <= total_available <= 6:
-        selected_treatment_count = total_available
-    if selected_treatment_count is None:
+    if total_available < 3:
         raise ValueError(
             "only {} complete equal-length segment(s) are available; at "
             "least three are required for a comparison design".format(
@@ -83,16 +166,17 @@ def create_beat_grid_design(
             )
         )
 
-    support = _pairwise_support(selected_treatment_count)
-    support_name = "complete-pair BIBD"
-    parameters = support["parameters"]
-    block_size = parameters["k"]
+    selected_treatment_count = min(treatment_count, total_available)
+    block_size = 2
     if media_type == "video" and block_size > 5:
         raise ValueError("video block size is limited to k<=5")
     if media_type == "audio" and block_size > 6:
         raise ValueError("audio block size is limited to k<=6")
     orderings = list(generate_orderings(block_size, mode=ordering_mode))
-    resolution = parameters["b"] * len(orderings)
+    resolution = (
+        selected_treatment_count * (selected_treatment_count - 1) // 2
+        * len(orderings)
+    )
     review_budget = 3 * resolution
     storage_estimate = assert_proxy_storage_budget(
         proxy_path,
@@ -100,6 +184,8 @@ def create_beat_grid_design(
         media_type,
         block_size * segment_seconds,
     )
+    support = _pairwise_support(selected_treatment_count)
+    parameters = support["parameters"]
     plan_id = uuid.uuid4().hex
     selected = select_virtual_segments(
         media_files,
@@ -137,6 +223,7 @@ def create_beat_grid_design(
         detection_score=detection_score,
         bpm_confirmed=True,
         plan_id=plan_id,
+        beats_per_bar=beats_per_bar,
     )
 
     design_id = uuid.uuid4().hex
@@ -169,9 +256,8 @@ def create_beat_grid_design(
         "plan_id": plan_id,
         "design_id": design_id,
         "parameters": parameters,
-        "support_design": support_name,
-        "requested_support_design": requested_support_name,
-        "requested_treatment_count": requested_treatment_count,
+        "support_design": "complete-pair BIBD",
+        "requested_treatment_count": treatment_count,
         "segment_duration_seconds": segment_seconds,
         "total_available_segments": selected["total_available"],
         "available_segments_by_media": selected["available_by_media"],

@@ -306,6 +306,10 @@ def _command_ingest(args, config):
             "path": metadata["path"],
             "media_type": media_type,
             "duration_seconds": metadata["duration_seconds"],
+            "has_audio": any(
+                stream.get("codec_type") == "audio"
+                for stream in metadata["streams"]
+            ),
         }))
     records = [record for _, record in sorted(records)]
     skipped = [item for _, item in sorted(skipped)]
