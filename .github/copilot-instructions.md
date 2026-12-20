@@ -107,8 +107,11 @@ candidate, \(D\) = free disk, \(M\) = free RAM.
 5. **Proxy storage:** \(b\cdot|G|\cdot P \le 0.1\,D\). Lazy render; delete
    candidates after judging unless `--keep`.
 6. **Concurrency:** 1 render worker, max 2 FFmpeg threads.
-7. **Guardrails:** refuse to render if free RAM < 1500 MB or free disk <
-   10 GB.
+7. **Guardrails:** use media-specific free-RAM floors for clip extraction and
+   proxy rendering: 1500 MB for video and 640 MB for audio; refuse either if
+   free disk < 10 GB. Keep one-worker/two-thread limits. Revisit these floors
+   only with measured peak usage plus an explicit OS reserve, and record
+   changes in `docs/DECISIONS.md`.
 8. **Streaming:** decode one frame/sample at a time through a pipe; never load
    a whole file into NumPy. No MoviePy for full-video decode.
 
@@ -133,10 +136,17 @@ Choose the triple \((v, k, |G|)\) so that
 b(v,k)\cdot |G| \;\le\; R/3
 \]
 
-i.e. the largest exploration you can *actually evaluate*. Memory then falls
-out automatically at this scale — proxies are a rounding error.
-**Review budget is the binding constraint; memory is what forces proxies and
-lazy rendering.**
+i.e. the largest exploration you can *actually evaluate*. Peak RAM is bounded
+by the largest active media operation because candidates are streamed and
+rendered sequentially; candidate count primarily increases total processing
+time and proxy storage. The review budget still caps the admissible candidate
+count, while media-specific free-RAM floors and lazy rendering protect the
+machine.
+
+The current review scheduler materializes all potential candidate pairs:
+for \(N=b|G|\), its pair table is \(N(N-1)/2\) and its scheduling scan is
+approximately \(O(RN^2)\). Benchmark custom designs beyond the validated
+operating points before increasing their review budget.
 
 ## 9. Machine constraints (treat as hard)
 
@@ -157,8 +167,12 @@ lazy rendering.**
 4. Lazy render; delete after judging unless `--keep`.
 5. Streaming always; no full-file decode into memory.
 6. If a requirement cannot be met under current resource guardrails, propose the smallest change that makes it admissible.
-7. Record every deviation in `docs/DECISIONS.md`.
-8. Do not claim a test passed unless you ran it and saw it pass.
+7. Peak RAM is set by the active media operation, not total candidate count:
+   process one candidate at a time and stream frames/samples. Candidate count
+   primarily scales total render time and proxy disk use. Measure process
+   high-water and retain explicit OS headroom before changing RAM floors.
+8. Record every deviation in `docs/DECISIONS.md`.
+9. Do not claim a test passed unless you ran it and saw it pass.
 
 ## 11. Module outline the agent should build
 

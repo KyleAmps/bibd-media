@@ -2,7 +2,8 @@
 
 from collections import Counter
 from itertools import combinations
-from typing import Dict, Iterable, List, Sequence, Tuple
+from itertools import product
+from typing import Dict, List, Sequence, Tuple
 
 
 class DesignValidationError(ValueError):
@@ -28,7 +29,10 @@ def validate_parameters(v: int, b: int, k: int, lam: int) -> int:
     if lam < 0:
         failures.append("lambda must be nonnegative")
     if failures:
-        raise DesignValidationError("; ".join(failures))
+        raise DesignValidationError(
+            "{}; use a validated PG(2,q) with q in 2, 3, 4, 5 or import "
+            "a validated block list".format("; ".join(failures))
+        )
 
     if b < v:
         failures.append("Fisher's inequality requires b >= v")
@@ -58,7 +62,10 @@ def validate_parameters(v: int, b: int, k: int, lam: int) -> int:
                 )
 
     if failures:
-        raise DesignValidationError("; ".join(failures))
+        raise DesignValidationError(
+            "{}; use a validated PG(2,q) with q in 2, 3, 4, 5 or import "
+            "a validated block list".format("; ".join(failures))
+        )
     return r
 
 
@@ -168,3 +175,77 @@ def load_block_design(path: str) -> Tuple[int, int, int, List[List[int]]]:
     ):
         raise DesignValidationError("blocks must be a list of treatment lists")
     return v, k, lam, blocks
+
+
+def _field_add(q: int, left: int, right: int) -> int:
+    if q == 4:
+        return left ^ right
+    return (left + right) % q
+
+
+def _field_multiply(q: int, left: int, right: int) -> int:
+    if q != 4:
+        return (left * right) % q
+    result = 0
+    while right:
+        if right & 1:
+            result ^= left
+        right >>= 1
+        left <<= 1
+        if left & 0b100:
+            left ^= 0b111
+    return result
+
+
+def _field_inverse(q: int, value: int) -> int:
+    if value == 0:
+        raise ZeroDivisionError("zero has no multiplicative inverse")
+    for candidate in range(1, q):
+        if _field_multiply(q, value, candidate) == 1:
+            return candidate
+    raise DesignValidationError(
+        "No inverse found for field element {} in GF({})".format(value, q)
+    )
+
+
+def _normalize_projective_vector(q: int, vector: Tuple[int, int, int]):
+    first_nonzero = next(value for value in vector if value)
+    inverse = _field_inverse(q, first_nonzero)
+    return tuple(_field_multiply(q, value, inverse) for value in vector)
+
+
+def generate_projective_plane(q: int) -> Dict[str, object]:
+    """Construct PG(2,q) for the supported prime-power orders 2, 3, 4, and 5."""
+    if q not in (2, 3, 4, 5):
+        raise DesignValidationError(
+            "supported projective-plane orders are 2, 3, 4, and 5"
+        )
+    points = sorted({
+        _normalize_projective_vector(q, vector)
+        for vector in product(range(q), repeat=3)
+        if any(vector)
+    })
+    point_ids = {point: index for index, point in enumerate(points)}
+    blocks = []
+    for line in points:
+        members = []
+        for point in points:
+            value = 0
+            for coefficient, coordinate in zip(line, point):
+                value = _field_add(
+                    q, value, _field_multiply(q, coefficient, coordinate)
+                )
+            if value == 0:
+                members.append(point_ids[point])
+        blocks.append(members)
+
+    v = q * q + q + 1
+    k = q + 1
+    validate_blocks(v=v, k=k, lam=1, blocks=blocks)
+    return {
+        "parameters": {
+            "v": v, "b": v, "r": k, "k": k, "lambda": 1, "q": q
+        },
+        "points": points,
+        "blocks": blocks,
+    }

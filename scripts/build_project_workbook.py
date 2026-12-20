@@ -40,7 +40,7 @@ def main():
     overview.append(["Candidate count", "b * |G|, not binomial(v, k) * k!"])
     overview.append(["Ordering caveat", "A BIBD and a position group do not guarantee directed pair balance; measure and report it."])
     overview.append(["Resource strategy", "Lazy low-resolution proxies, streaming decode, one render worker, at most two FFmpeg threads."])
-    overview.append(["Current status", "Bootstrap: validation CLI and tests. Media processing, comparisons, and ratings remain planned."])
+    overview.append(["Current status", "Automated tests cover synthetic media; human judging and real-world audio/video validation remain."])
     overview.column_dimensions["A"].width = 24
     overview.column_dimensions["B"].width = 100
     for cell in overview["A"]:
@@ -55,14 +55,29 @@ def main():
         "Milestones",
         ["Milestone", "Scope", "Acceptance evidence", "Status"],
         [
-            ["Design core", "BIBD validation, imported blocks, support designs, ordering groups, directed coverage.", "pytest fixtures for exact/invalid designs and ordered-pair metrics.", "In progress"],
-            ["Media catalog and clips", "Read-only source registration, SQLite metadata, deterministic t-second clip manifests.", "Synthetic audio/video probe and clip tests.", "Planned"],
-            ["Safe proxy rendering", "Lazy FFmpeg rendering, RAM/disk guards, streaming, cache cleanup.", "Synthetic FFmpeg fixtures and resource-guard tests.", "Planned"],
-            ["Blind comparison", "Blind A/B/ties, resumable sessions, budget-aware pairing.", "Resume and scheduling tests.", "Planned"],
-            ["Ranking and evaluation", "Bradley-Terry MLE + bootstrap intervals; secondary Elo.", "Known synthetic preference recovery and uncertainty tests.", "Planned"],
-            ["End-to-end pilot", "Fano-plane video/audio runbooks and Windows docs.", "Reproducible pilot under documented constraints.", "Planned"],
+            ["Design core", "BIBD validation, PG(2,q) support, imported blocks, five order modes, candidate metadata, directed coverage.", "Design tests for q=2..5, ordering orbits, resolution, and directed-pair reporting.", "Implemented"],
+            ["Media catalog and clips", "Read-only source registration, SQLite metadata, repeatable normalized t-second clip extraction.", "Catalog tests; synthetic FFmpeg probe/clip fixture.", "Implemented and tested"],
+            ["Safe proxy rendering", "Lazy proxy render, RAM/disk guards, 10% storage estimate, streaming decode, cleanup.", "Synthetic audio/video render fixtures plus guard tests.", "Implemented and tested; target hardware pending"],
+            ["Blind comparison", "Randomized A/B, ties, budget-aware scheduling, persistent sessions and resume.", "Session persistence and scheduler tests.", "Implemented"],
+            ["Ranking and evaluation", "Connected-graph Bradley-Terry MLE + bootstrap intervals; secondary Elo.", "Synthetic preference and tie tests.", "Implemented"],
+            ["End-to-end pilot", "Fano-plane audio/video runbooks and runtime resource checks.", "Audio clip/design/proxy workflow is covered by synthetic tests; blind judging and video validation remain.", "Audio media pipeline validated; judging/video pending"],
         ],
         [24, 66, 66, 18],
+    )
+    _add_table_sheet(
+        workbook,
+        "Implementation map",
+        ["Module", "Responsibilities", "Important constraints"],
+        [
+            ["bibd.py / ordering.py / design.py", "Finite-plane support, validated JSON import, position groups, candidate provenance, directed coverage.", "No general NP-hard search; candidate count bounded by R/3."],
+            ["catalog.py", "SQLite source, clip, design, candidate, comparison, and rating persistence.", "Raw sources stay read-only; generated DB ignored by Git."],
+            ["ffmpeg.py / render.py", "Metadata probe, clip encode, chunked frame/sample decode, lazy concat proxy.", "Argument lists only; one render worker; at most 2 threads."],
+            ["memory.py", "Free RAM/disk guards, proxy storage estimate, peak RSS.", "Refuse video below 1500 MB and audio below 640 MB free RAM; both require 10 GB free disk."],
+            ["compare.py", "Balanced schedule, blind labels, tie recording, resumable reviews.", "Local-only; no external judge API."],
+            ["rating.py", "Bradley-Terry MLE with bootstrap CI and Elo.", "Report no finite MLE when comparison outcomes are disconnected."],
+            ["cli.py / config.py", "End-to-end terminal commands and validated YAML configuration.", "No cloud, telemetry, or external API calls."],
+        ],
+        [32, 75, 58],
     )
     _add_table_sheet(
         workbook,
@@ -81,8 +96,8 @@ def main():
         "Constraints and risks",
         ["Item", "Requirement / risk", "Mitigation"],
         [
-            ["Review budget", "Too many candidates produce noisy rankings.", "Enforce b * |G| <= R/3 before candidate generation."],
-            ["Memory", "Memory can spike during media decoding.", "Stream one frame/sample, lazy proxies, refuse below 1500 MB free RAM."],
+            ["Review budget", "Too many candidates produce noisy rankings; scheduler has O(N^2) pair-table memory and approximately O(R*N^2) work.", "Enforce b * |G| <= R/3; at N=186, 17,205 potential pairs used 1.93 MB traced Python allocations."],
+            ["Memory", "Memory depends on source format, resolution, and the active media operation.", "Use media-specific free-RAM guards, one worker/two threads, and bounded streaming."],
             ["Disk", "Proxy accumulation can consume the available storage.", "Enforce free disk guard, estimate proxy storage, clean after judging unless --keep."],
             ["Directed balance", "Unordered BIBD pair balance does not imply order balance.", "Report ordered-pair coverage as a distinct metric."],
             ["Media variation", "FFmpeg seeking and concat behavior depend on streams/codecs.", "Normalize proxy streams and test with synthetic fixtures."],

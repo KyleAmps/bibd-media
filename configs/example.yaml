@@ -3,8 +3,13 @@ project:
   media_types:
     - video
     - audio
+  catalog: ./data/catalog.sqlite
   clip_duration_seconds: 15
   workspace: ./data
+clips:
+  video_width: 640
+  video_height: 360
+  frame_rate: 30
 
 design:
   treatments: 7
@@ -17,14 +22,16 @@ design:
     mode: cyclic
     include_reversal: false
   review_budget: 63
-  max_candidates_fraction_of_budget: 0.3333333333
+  max_candidates_fraction_of_budget: 0.3333333333333333
 
 render:
   lazy: true
   keep_after_judging: false
   workers: 1
   ffmpeg_threads: 2
-  minimum_free_ram_mb: 1500
+  minimum_free_ram_mb:
+    video: 1500
+    audio: 640
   minimum_free_disk_gb: 10
   video:
     width: 640

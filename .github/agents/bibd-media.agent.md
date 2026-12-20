@@ -28,11 +28,16 @@ the durable source for the full project brief.
   ordering; keep video `k <= 5`, audio `k <= 6`, and avoid `S_k` for `k >= 5`
   except for finalists.
 - Render lazily; delete judged candidates unless `--keep`. Use one render
-  worker and no more than two FFmpeg threads. Refuse rendering below 1500 MB
-  free RAM or 10 GB free disk.
+  worker and no more than two FFmpeg threads. Refuse video clip/render work
+  below 1500 MB free RAM, audio work below 640 MB, or either below 10 GB free
+  disk. Change these floors only with measured peak usage and documented OS
+  headroom.
 - Stream decoded frames/samples; never load whole media into NumPy. Do not use
   MoviePy for full-video decoding. Use `subprocess` argument lists, never
   `shell=True`.
+- Treat peak RAM as operation-scoped, not candidate-count-scoped: candidates
+  are rendered sequentially and media is streamed. Candidate count primarily
+  scales total work and proxy storage.
 - Keep source media read-only; use SQLite for metadata and JSON/YAML for
   manifests/config. The MVP has no cloud, telemetry, or external APIs.
 - Follow Python 3.11 and Windows constraints. Keep tests focused and run them

@@ -2,9 +2,12 @@
 
 ## Current status
 
-Repository bootstrap: durable instructions, project documentation, packaging,
-the parameter/block validation CLI, a small test suite, and workbook
-generator. The media pipeline and statistical ranking are not implemented yet.
+Core implementation is in place: BIBD validation and PG(2,q) construction,
+ordering/candidate generation, ordered-pair measurement, SQLite catalog,
+resource guards, FFmpeg wrappers, lazy proxy rendering, blind comparison and
+resume, Bradley-Terry bootstrap intervals, Elo, CLI, and synthetic media tests.
+Remaining work is hardware validation and a real pilot on a machine with the
+required FFmpeg build.
 
 ## Milestones
 
@@ -22,5 +25,4 @@ generator. The media pipeline and statistical ranking are not implemented yet.
 6. **End-to-end pilot** — Fano-plane video/audio examples that fit the stated
    review budgets and documented Windows instructions.
 
-Each milestone must include focused tests and update
-`docs/EVALUATION.md`. Do not describe a planned capability as implemented.
+Synthetic media fixtures cover the FFmpeg path when the tools are available. Real-world media and human judging require further validation.

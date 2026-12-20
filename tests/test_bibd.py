@@ -34,6 +34,7 @@ def test_parameter_check_reports_failed_necessary_conditions():
 
     assert "Fisher's inequality" in str(error.value)
     assert "vr=bk fails" in str(error.value)
+    assert "validated PG(2,q)" in str(error.value)
 
 
 def test_block_validation_rejects_pair_imbalance():

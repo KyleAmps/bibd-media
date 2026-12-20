@@ -8,7 +8,9 @@ version = "0.1.0"
 description = "Local audio/video sequence exploration with BIBDs and structured ordering"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "PyYAML>=6.0",
+]
 
 [project.optional-dependencies]
 dev = [
@@ -18,6 +20,7 @@ dev = [
 
 [project.scripts]
 bibd-media = "bibd_media.cli:main"
+bibd-media-gui = "bibd_media.gui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

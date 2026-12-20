@@ -1,11 +1,47 @@
 # Evaluation
 
-## Baseline
+## Current validation status
 
-The project is at bootstrap stage. Current checks cover necessary BIBD
-parameter conditions and exact validation of a supplied block list. They do
-not yet exercise FFmpeg, media decoding/rendering, comparison scheduling, or
-ranking; those tests are milestone requirements, not completed claims.
+The latest local run of the 55-test Python 3.12 suite reported **52 passed,
+3 skipped** because FFmpeg and ffprobe were not available on PATH. An earlier
+full run with temporary FFmpeg 9.1 reported **49 passed** before the GUI and
+its additional tests were added. The suite covers BIBD
+parameter/block checks, projective planes PG(2,2) through PG(2,5), all ordering
+modes, candidate budget checks, catalog persistence, resumable pair
+scheduling, tie handling, Bradley-Terry, Elo, resource guards, and an
+end-to-end design/rank CLI flow.
+
+The FFmpeg fixture tests generate synthetic audio and mixed-stream video,
+probe metadata, decode bounded frames/PCM, cut normalized clips (including
+silence for a video with no audio), concatenate proxies, and discard generated
+proxies. Earlier validation used local user-provided media; source-specific measurements have been removed.
+
+### RAM estimate and guard rationale
+
+Peak memory depends on source format, resolution, and active media operation; source-specific measurements are omitted.
+
+Use media-specific free-RAM admission guards, bounded streaming, and one render worker with at most two FFmpeg threads.
+
+Candidate count does not multiply peak RAM: clips and candidates are streamed
+and rendered sequentially, with one active FFmpeg process. Candidate count
+does increase cumulative CPU/render time and proxy storage, which are bounded
+separately by `b * |G| <= R/3` and the 10%-of-free-disk proxy estimate. The
+user's normal shell still needs FFmpeg and ffprobe on PATH; the verified
+portable build used for this test was temporary and has been removed.
+
+The comparison scheduler is a separate scaling cost. It materializes all
+\(N(N-1)/2\) possible candidate pairs and scans them repeatedly while
+scheduling, giving \(O(N^2)\) pair-table memory and approximately \(O(RN^2)\)
+work. `tracemalloc` measurements were:
+
+| Operating point | Candidates \(N\) | Possible pairs | Review budget \(R\) | Peak traced Python allocations | Schedule time |
+|---|---:|---:|---:|---:|---:|
+| Fano audio pilot | 21 | 210 | 63 | 0.03 MB | 0.01 s |
+| PG(2,5) audio scale | 186 | 17,205 | 558 | 1.93 MB | 2.92 s |
+
+The timing includes `tracemalloc` overhead. The validated scale point is
+small; imported designs substantially beyond it need a scheduler benchmark or
+an algorithm that avoids materializing every pair.
 
 ## Metrics required for end-to-end evaluation
 
@@ -20,6 +56,8 @@ ranking; those tests are milestone requirements, not completed claims.
   uncertainty in Bradley-Terry scores.
 - Ranking: Bradley-Terry primary estimates with bootstrap confidence
   intervals; Elo reported only as a secondary comparison.
+- Proxy storage estimate: estimated bytes per candidate and total estimate
+  must remain within 10% of free disk.
 
 ## References
 

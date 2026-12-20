@@ -1,79 +1,211 @@
 # bibd-media
 
-Local, reproducible exploration of audio and video sequences using balanced
-incomplete block designs (BIBDs), structured position groups, blind pairwise
-comparison, and ranking.
+A local, reproducible tool for exploring combinations and orderings of audio
+and video clips with balanced incomplete block designs (BIBDs), lazy FFmpeg
+proxies, blind pairwise reviews, and Bradley-Terry/Elo ratings.
 
-> **Project status:** initial project scaffold. The design-validation CLI and
-> test suite are in place; media ingestion, rendering, comparison, and ranking
-> are planned work and are not yet implemented.
+## Status
 
-## Why factor the factorial?
+The implementation includes the parameter/block validator, PG(2,q) support
+designs for q = 2, 3, 4, 5, all five ordering modes, SQLite catalog, clip and
+proxy pipeline, review scheduler/resume flow, ratings, CLI, tests, and workbook.
+The latest local run passed 52 tests; 3 FFmpeg-dependent tests were skipped
+because `ffmpeg` and `ffprobe` are currently unavailable on PATH. Automated synthetic media tests validate the FFmpeg path. Install FFmpeg and put both `ffmpeg` and `ffprobe` on PATH for normal
+use.
+
+## Factor the factorial
 
 Enumerating every content combination and every order costs
-\(\binom{v}{k}\,k!\). This project separates that work into two layers:
+\(\binom{v}{k}\,k!\). Instead:
 
 1. A \((v,k,\lambda)\)-BIBD selects \(b\) blocks. Each block contains \(k\)
    treatments, each treatment occurs \(r\) times, and every unordered pair
    occurs together exactly \(\lambda\) times.
-2. A position group \(G \le S_k\) generates a limited set of orders for each
-   block.
+2. A position group \(G \le S_k\) generates the allowed orders for each block.
 
-The candidate count is the resolution \(b|G|\), not
-\(\binom{v}{k}k!\). The BIBD balances co-occurrence; the position group
-structures order. A BIBD plus an ordering group does **not** by itself ensure
-balanced directed order (whether \(a\) precedes \(b\) as often as the reverse).
-Ordered-pair coverage must be measured and reported.
+Resolution is \(b|G|\), not \(\binom{v}{k}k!\). Necessary BIBD conditions are
+\(vr=bk\), \(\lambda(v-1)=r(k-1)\), Fisher's inequality \(b\ge v\), and
+\(k<v\). They are not sufficient: arbitrary instances are not searched.
+Generate PG(2,q) for q ∈ {2,3,4,5}, or import and validate a JSON block list.
+Incidence matrices are represented as blocks-by-treatments (rows \(b\),
+columns \(v\)).
 
-The necessary BIBD equations are \(vr=bk\) and
-\(\lambda(v-1)=r(k-1)\), with Fisher's inequality \(b\ge v\) and \(k<v\).
-These conditions are necessary, not sufficient. The initial validator checks
-parameters and imported blocks; it does not search for arbitrary BIBDs.
+Ordering modes are `all_permutations`, `cyclic`, `dihedral`, `group_orbit`,
+and `directed_design`. `all_permutations` is limited to k≤4 unless explicitly
+enabled for finalists. `group_orbit` takes explicit subgroup permutations and
+orbit representatives; `directed_design` takes explicit slot orders. Candidate
+metadata retains block, ordered clip IDs, mode, group element, orbit ID, and
+representative status.
 
-## Resource strategy
+A plain BIBD plus a position group does **not** guarantee that each treatment
+precedes another equally often in both directions. The CLI reports directed
+pair coverage and reverse balance as a separate measured metric; it never
+assumes them.
 
-The review budget \(R\), not memory, limits useful exploration:
+## Resource and review-budget constraints
+
+The review budget \(R\) is the exploration limit:
 
 \[
 b|G| \le R/3
 \]
 
-This leaves roughly three comparisons per candidate as a minimum planning
-target. Use cyclic ordering \(C_k\) by default; use dihedral ordering when
-reversal matters. Avoid all \(k!\) orders for \(k\ge5\), except for finalists.
-Choose \(k\le5\) for video and \(k\le6\) for audio.
+The CLI refuses candidate resolutions that exceed this ratio. It also
+estimates worst-case proxy storage from the candidate duration (about 0.5 MB
+per 15 seconds of video or 0.1 MB per 15 seconds of audio) and requires
+that estimate to fit within 10% of free disk. Proxy rendering is lazy; a proxy
+is discarded after interactive judging unless `--keep` is used.
 
-Proxies are rendered lazily and removed after judging unless explicitly kept.
-The eventual renderer must use one worker, at most two FFmpeg threads, refuse
-to render below 1500 MB free RAM or 10 GB free disk, and stream decoded
-frames/samples rather than loading full media into memory. Raw media is
-read-only and should be stored externally where possible.
+Peak RAM is determined mainly by the active clip/proxy operation, not by the
+number of candidates: one FFmpeg worker processes streams sequentially. More
+candidates increase total render time and proxy storage; the review-budget and
+disk guards bound those costs. Clipping and proxy rendering use one worker and
+at most two FFmpeg threads.
+They refuse video work below 1500 MB free RAM and audio work below 640 MB;
+both require at least 10 GB free disk. These are free-memory floors, not the
+amount the operation is expected to consume. Frame/sample decoding uses
+bounded stdout chunks; whole media is never loaded into NumPy. Raw source
+files are registered read-only and are never modified. The application uses
+no cloud services, telemetry, or external APIs.
 
-Audio uses the same design and rating pipeline. Audio proxies are smaller, but
-listening fatigue and the review budget still constrain the number of
-candidates. Report audio continuity dimensions (loudness, timbre, phase,
-rhythm) separately from video dimensions (visuals, motion, colour, rhythm).
+The current review scheduler stores all \(N(N-1)/2\) potential candidate pairs
+(\(N=b|G|\)). At the audio scale point \(N=186, R=558\), that is 17,205 pairs;
+a local measurement showed 1.93 MB peak traced Python allocations and 2.92 s
+with tracing enabled. Benchmark larger custom designs before raising their
+review budget.
 
-## Current commands
+Video clips are normalized to the configured frame size and frame rate with
+H.264 and AAC stereo; silent audio is added to silent video sources so the
+concat demuxer receives consistent streams. Audio clips are mono 16 kHz AAC.
+This keeps concatenation reproducible across mixed source formats.
 
-Requires Python 3.11 or newer.
+The target is Windows/Python 3.11 on an resource-constrained machine. Proxies are
+low-resolution; media files and generated SQLite databases are excluded from
+version control.
+
+## Install
+
+Install a full FFmpeg build with `ffmpeg` and `ffprobe` on PATH (including
+libx264 and AAC). On Windows, the verified WinGet package can be installed from
+PowerShell with:
+
+```powershell
+winget install --id Gyan.FFmpeg.Shared --exact
+```
+
+After installation, restart VS Code and check `ffmpeg -version` and
+`ffprobe -version` in a new PowerShell window. Then:
 
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
 pytest
-bibd-media check-parameters --v 7 --b 7 --k 3 --lambda 1
-bibd-media validate-blocks path\to\blocks.json
 ```
 
-`check-parameters` checks necessary arithmetic conditions only. It does not
-prove that a BIBD exists. `validate-blocks` checks block size, treatment
-replications, and unordered-pair concurrence for the supplied design.
+The FFmpeg fixture tests create their own short synthetic media and skip only
+when FFmpeg/ffprobe is missing. The Linux CI job installs FFmpeg to run them.
 
-## Planned components
+## Desktop GUI
 
-The roadmap is in [docs/PLAN.md](docs/PLAN.md); the durable project
-requirements are in [.github/copilot-instructions.md](.github/copilot-instructions.md).
-Important design decisions and deviations belong in
-[docs/DECISIONS.md](docs/DECISIONS.md).
+After installation, launch the offline Tkinter interface from PowerShell:
+
+```powershell
+.\.venv\Scripts\bibd-media-gui.exe
+```
+
+Choose a folder and select **audio** or **video**, then use **Run full pilot**.
+The GUI runs ingest, clip creation, the configured Fano design, blind A/B
+reviews, Bradley-Terry/Elo ranking, and renders the top-ranked sequence. It
+limits cutting and treatment selection to the chosen folder, even when the
+catalog contains media from previous runs.
+It shows an approximate remaining time; review time initially assumes 90 seconds
+per comparison and adjusts to your pace. Use **Play A** / **Play B** in each
+review and select a preference, tie, or **Skip / pause**. A paused session ID
+is retained in the window and can be resumed later with **Resume and rank**.
+
+The GUI opens the generated clip folder (`data\clips`) or the ranked proxy
+folder (`data\proxies\ranked-<session-id>`); **Play ranked sequence** opens the
+proxy in your default media player. FFmpeg and ffprobe must be installed and
+available on PATH. The GUI is a local interface and does not upload media.
+
+## Typical workflow
+
+Use the Fano plane as the pilot: 7 treatments, block size 3, 7 blocks, cyclic
+ordering, 21 candidates, and 63 comparisons at 3 per candidate.
+
+```powershell
+# Initialize the local SQLite catalog.
+bibd-media init
+
+# Register every source in a directory (recursively); probing does not alter it.
+bibd-media ingest --media-type video .\data\raw\video
+# Audio works the same way; FFprobe detects the container/codec.
+bibd-media ingest --media-type audio .\data\raw\audio
+
+# Cut full 15-second clips from every registered source (short tails are ignored).
+bibd-media cut --media-type audio --clip-duration 15
+
+# Build the seven-treatment audio pilot. If there are extra clips, the CLI
+# deterministically selects one per source first; pass --clip-ids-json to choose.
+bibd-media --config configs\example.yaml design --media-type audio --plane-order 2
+
+# Report directed coverage, then create and work through a blind review session.
+bibd-media coverage <design-id>
+bibd-media compare <design-id>
+
+# If interrupted, pass the printed session ID to resume pending comparisons.
+bibd-media compare --session-id <session-id> <design-id>
+
+# Rank reviewed candidates; Bradley-Terry is primary, Elo is secondary.
+bibd-media rank <design-id> --bootstrap-samples 200
+```
+
+The YAML config is optional. `--config` must precede the subcommand. `ingest`
+accepts individual files or directories (searched recursively); audio formats
+are identified by FFprobe rather than a fixed filename-extension allowlist.
+Unrecognized files found inside a directory are listed as skipped in the
+command output. There is no fixed seven-file ingest limit. A design still uses
+exactly \(v\) treatments: when more than \(v\) clips are available, it selects
+one clip from each distinct source first, in source-path order. Use
+`--clip-ids-json` with an ordered array of exactly \(v\) clip IDs to override
+that selection. Use `--blocks-json`
+instead of `--plane-order` to import
+[examples/fano_blocks.json](examples/fano_blocks.json) or a JSON document with
+`v`, `k`, `lambda`, and `blocks` keys. For `group_orbit`, pass JSON arrays of permutations with
+`--subgroup-json` and `--orbit-representatives-json`. For `directed_design`,
+pass an explicit permutation list via `--directed-orders-json`. Measure
+coverage for every imported/explicit design; no mode is assumed to be directed
+balanced.
+
+`compare` prints anonymous A/B proxy paths for opening in a local media player.
+The response may be `a`, `b`, `tie`, or `skip`. Session state is persisted in
+SQLite. Bradley-Terry estimates use ties as half a win for each side and
+bootstrap intervals; a non-strongly-connected result graph is rejected because
+it does not have a finite identifiable MLE. Elo is secondary.
+
+## CLI reference
+
+```text
+bibd-media init [--database PATH]
+bibd-media check-parameters --v V --b B --k K --lambda L
+bibd-media validate-blocks FILE.json
+bibd-media plane --q {2,3,4,5}
+bibd-media ingest [--database PATH] [--media-type auto|video|audio] FILE_OR_DIRECTORY...
+bibd-media cut [--database PATH] [--media-type TYPE] [--clip-duration SEC] [--source-path PATH ...]
+bibd-media design --media-type TYPE (--plane-order Q | --blocks-json FILE) [--clip-ids-json FILE]
+bibd-media coverage DESIGN_ID
+bibd-media render [--keep] DESIGN_ID CANDIDATE_ID
+bibd-media compare [--session-id ID] [--budget R] DESIGN_ID
+bibd-media rank [--bootstrap-samples N] DESIGN_ID
+bibd-media-gui
+bibd-media status [--media-type TYPE]
+```
+
+## Project files
+
+- Durable constraints and agent role: [.github/copilot-instructions.md](.github/copilot-instructions.md) and [.github/agents/bibd-media.agent.md](.github/agents/bibd-media.agent.md)
+- Implementation plan: [docs/PLAN.md](docs/PLAN.md)
+- Evaluation protocol/status: [docs/EVALUATION.md](docs/EVALUATION.md)
+- Decisions/deviations: [docs/DECISIONS.md](docs/DECISIONS.md)
+- Workbook: [docs/bibd_media_project_plan.xlsx](docs/bibd_media_project_plan.xlsx)
