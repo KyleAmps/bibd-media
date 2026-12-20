@@ -105,6 +105,9 @@ class VirtualSegmentRenderer:
         segment_records = {}
         candidate_durations = {}
         for candidate_id, ordered_segment_ids in candidates:
+            ordered_segment_ids = self.catalog.expand_virtual_treatments(
+                ordered_segment_ids
+            )
             segments = self.catalog.get_virtual_segments(
                 ordered_segment_ids
             )
@@ -163,6 +166,13 @@ class VirtualSegmentRenderer:
         })
 
     def render_candidate(self, candidate_id, ordered_segment_ids):
+        self._start_progress(((candidate_id, ordered_segment_ids),))
+        return self._render_candidate(candidate_id, ordered_segment_ids)
+
+    def _render_candidate(self, candidate_id, ordered_segment_ids):
+        ordered_segment_ids = self.catalog.expand_virtual_treatments(
+            ordered_segment_ids
+        )
         segments = self.catalog.get_virtual_segments(ordered_segment_ids)
         if any(segment["media_type"] != self.media_type for segment in segments):
             raise ValueError("candidate segment media_type does not match")
@@ -230,8 +240,8 @@ class VirtualSegmentRenderer:
             (candidate_a_id, segment_ids_a),
             (candidate_b_id, segment_ids_b),
         ))
-        proxy_a = self.render_candidate(candidate_a_id, segment_ids_a)
-        proxy_b = self.render_candidate(candidate_b_id, segment_ids_b)
+        proxy_a = self._render_candidate(candidate_a_id, segment_ids_a)
+        proxy_b = self._render_candidate(candidate_b_id, segment_ids_b)
         comparison_dir = self.output_dir / ("review-" + comparison_id)
         comparison_dir.mkdir(parents=True, exist_ok=True)
         anonymous_a = comparison_dir / ("A" + proxy_a.suffix)

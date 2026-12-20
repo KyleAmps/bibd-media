@@ -2,37 +2,23 @@
 
 ## Current validation status
 
-On the beat-grid feature branch, the latest full Python test run reported
-**78 passed, 3 skipped**. The skips are FFmpeg-dependent tests; FFmpeg and
-ffprobe are not available on PATH in this environment. New focused tests cover
-bounded beat-grid settings and deterministic virtual selection, BPM estimation
-and fallback/window selection, the bounded two-worker probe pool, video preset
-and seek argument placement, persisted virtual BIBD plans/comparison outcomes,
-selected-pair lazy rendering and numeric cache-aware progress (with FFmpeg
-mocked), automatic rendering on pending-row selection, embedded A/B playback
-control flow, actionable VLC setup errors, progress display, and comparison
-pagination. GUI unit tests verify all 63 pilot rows populate the table and
-design-preview sections are styled separately. A Tk widget-construction
-smoke test confirmed both tabs render and the Review tab remains locked until
-a design is ready.
+The latest full Python test run reported **107 passed**. It covers BIBD
+parameter/block checks, projective planes PG(2,2) through PG(2,5), ordering
+modes, comparison scheduling and ratings, catalog persistence, resource
+guards, synthetic FFmpeg fixtures, GUI behavior, and the CLI.
 
-The prior base-branch run of the 55-test Python 3.12 suite reported
-**52 passed, 3 skipped** because FFmpeg and ffprobe were unavailable. An
-earlier full run with temporary FFmpeg 9.1 reported **49 passed** before the
-GUI and its additional tests were added. The suite covers BIBD
-parameter/block checks, projective planes PG(2,2) through PG(2,5), all ordering
-modes, candidate budget checks, catalog persistence, resumable pair
-scheduling, tie handling, Bradley-Terry, Elo, resource guards, and an
-end-to-end design/rank CLI flow.
+Focused iterative-review tests verify that distinct good sequences become
+treatments in a valid pairwise BIBD, candidates expand into concatenated
+parent sequences, the lazy renderer encodes the underlying media segments,
+the final two-parent stage includes both orders when enabled, and one
+remaining winner completes a sequence. GUI tests cover winner deduplication
+and starting refinement without an FFmpeg requirement. No final output file
+or destination is created by these tests.
 
-The current branch's successful tests validate the planning and persistence
-logic, not a real FFmpeg encode. GUI rendering and embedded playback against
-the project's actual media still require FFmpeg/ffprobe and VLC Media Player,
-plus a desktop smoke test. The Python `python-vlc` binding is declared in the
-project dependencies and installed in the project venv; importing it here
-confirmed that the native `libvlc.dll` runtime is not installed. The
-earlier real-WAV results below belong to the original eager-cut pilot, not
-this new beat-grid workflow.
+Real project media and end-to-end playback in the desktop GUI still need a
+manual smoke test on a system with FFmpeg/ffprobe and VLC available. Passing
+synthetic fixture tests does not establish real-media seek accuracy or
+playback behavior.
 
 The supplied screenshot's pager already reported 63 proposed comparisons.
 The apparent single-row design was a viewport/layout problem: the plan summary

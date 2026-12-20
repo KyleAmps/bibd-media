@@ -47,6 +47,30 @@ def test_catalog_persists_design_candidate_metadata(tmp_path):
     assert set(stored[0]["ordered_clip_ids"]).issubset(set(clip_ids))
 
 
+def test_candidate_review_rows_persist_good_only_and_default_to_excluded(
+    tmp_path,
+):
+    catalog, design_id, _, _ = _create_fano_catalog(tmp_path)
+    candidates = catalog.list_candidates(design_id)
+    selected_id = candidates[0]["candidate_id"]
+    unmarked_id = candidates[1]["candidate_id"]
+
+    before = catalog.list_candidate_review_rows(design_id)
+    assert before[0]["outcome"] is None
+    assert before[1]["outcome"] is None
+
+    catalog.record_candidate_good(selected_id)
+    after = {
+        row["candidate_id"]: row
+        for row in catalog.list_candidate_review_rows(design_id)
+    }
+
+    assert after[selected_id]["outcome"] == "good"
+    assert after[unmarked_id]["outcome"] is None
+    with pytest.raises(KeyError, match="unknown candidate id"):
+        catalog.record_candidate_good("missing-candidate")
+
+
 def test_catalog_comparison_session_can_resume_and_prevents_double_record(
     tmp_path,
 ):

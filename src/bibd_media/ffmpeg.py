@@ -15,6 +15,10 @@ class FFmpegError(RuntimeError):
     """Raised when an FFmpeg operation fails or required tools are missing."""
 
 
+def subprocess_creation_flags():
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def missing_ffmpeg_tools():
     return [
         name for name in ("ffmpeg", "ffprobe")
@@ -73,6 +77,7 @@ def _run(arguments, executable, timeout=None, progress_callback=None):
                 stdout=subprocess.PIPE,
                 stderr=error_output,
                 shell=False,
+                creationflags=subprocess_creation_flags(),
             )
             progress = {}
             try:
@@ -126,6 +131,7 @@ def _run(arguments, executable, timeout=None, progress_callback=None):
         check=False,
         timeout=timeout,
         shell=False,
+        creationflags=subprocess_creation_flags(),
     )
     if result.returncode:
         message = result.stderr.decode("utf-8", errors="replace").strip()
@@ -312,6 +318,7 @@ def _stream_command(arguments, chunk_bytes, allow_final_partial=False,
         stdout=subprocess.PIPE,
         stderr=error_output,
         shell=False,
+        creationflags=subprocess_creation_flags(),
     )
     try:
         while True:

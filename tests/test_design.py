@@ -37,6 +37,13 @@ def test_cyclic_and_dihedral_have_expected_unique_orders():
     assert len({order.positions for order in dihedral}) == 6
 
 
+def test_fixed_order_emits_only_the_identity_order():
+    fixed = list(generate_orderings(2, "fixed"))
+
+    assert len(fixed) == 1
+    assert fixed[0].positions == (0, 1)
+
+
 def test_exhaustive_ordering_needs_explicit_finalist_opt_in():
     with pytest.raises(OrderingError, match="allow_exhaustive"):
         list(generate_orderings(5, "all_permutations"))

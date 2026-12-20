@@ -102,6 +102,43 @@ def test_ffmpeg_run_reports_output_time_progress(monkeypatch):
     assert progress == [0.5, 1.25]
 
 
+def test_ffmpeg_subprocesses_use_windowless_creation_flag(monkeypatch):
+    flags = 0x08000000
+    captured = []
+
+    class FakeProcess:
+        def __init__(self):
+            self.stdout = io.BytesIO(
+                b"out_time=00:00:00.500000\nprogress=end\n"
+            )
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    def fake_popen(_command, **kwargs):
+        captured.append(kwargs["creationflags"])
+        return FakeProcess()
+
+    def fake_run(_command, **kwargs):
+        captured.append(kwargs["creationflags"])
+        return subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(ffmpeg_module.subprocess, "CREATE_NO_WINDOW", flags,
+                        raising=False)
+    monkeypatch.setattr(ffmpeg_module, "_binary", lambda name: name)
+    monkeypatch.setattr(ffmpeg_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(ffmpeg_module.subprocess, "Popen", fake_popen)
+
+    ffmpeg_module._run([], "ffprobe")
+    ffmpeg_module._run([], "ffmpeg", progress_callback=lambda _: None)
+    list(ffmpeg_module._stream_command([], 64, allow_final_partial=True))
+
+    assert captured == [flags, flags, flags]
+
+
 def test_missing_ffmpeg_tools_are_reported_before_media_scan(monkeypatch):
     monkeypatch.setattr(ffmpeg_module.shutil, "which", lambda _: None)
 

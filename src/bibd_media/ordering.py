@@ -79,6 +79,12 @@ def generate_orderings(
             )
         return
 
+    if mode == "fixed":
+        yield OrderSpec(
+            identity, json.dumps(list(identity)), "orbit-0", True
+        )
+        return
+
     if mode in ("cyclic", "dihedral"):
         bases = [identity]
         if mode == "dihedral":
@@ -144,7 +150,7 @@ def generate_orderings(
         return
 
     raise OrderingError(
-        "unknown ordering mode {!r}; choose all_permutations, cyclic, "
+        "unknown ordering mode {!r}; choose fixed, all_permutations, cyclic, "
         "dihedral, group_orbit, or directed_design".format(mode)
     )
 

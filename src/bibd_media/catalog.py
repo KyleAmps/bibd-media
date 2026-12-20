@@ -113,6 +113,20 @@ CREATE TABLE IF NOT EXISTS candidates (
         CHECK (status IN ('pending', 'rendered', 'judged')),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS candidate_judgments (
+    candidate_id TEXT PRIMARY KEY REFERENCES candidates(candidate_id)
+        ON DELETE CASCADE,
+    outcome TEXT NOT NULL CHECK (outcome = 'good'),
+    reviewed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS sequence_treatments (
+    treatment_id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL REFERENCES beat_grid_plans(plan_id),
+    source_design_id TEXT NOT NULL REFERENCES designs(design_id),
+    source_candidate_id TEXT REFERENCES candidates(candidate_id),
+    ordered_children_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS comparison_sessions (
     session_id TEXT PRIMARY KEY,
     design_id TEXT NOT NULL REFERENCES designs(design_id),
@@ -146,6 +160,8 @@ CREATE INDEX IF NOT EXISTS idx_clips_media ON clips(media_id, ordinal);
 CREATE INDEX IF NOT EXISTS idx_virtual_segments_plan
     ON virtual_segments(plan_id, media_id, ordinal);
 CREATE INDEX IF NOT EXISTS idx_candidates_design ON candidates(design_id);
+CREATE INDEX IF NOT EXISTS idx_sequence_treatments_plan
+    ON sequence_treatments(plan_id);
 CREATE INDEX IF NOT EXISTS idx_comparisons_session ON comparisons(session_id);
 """
 
@@ -176,7 +192,7 @@ class Catalog:
     def initialize(self):
         with self.connection() as connection:
             connection.executescript(_SCHEMA)
-            connection.execute("PRAGMA user_version = 3")
+            connection.execute("PRAGMA user_version = 5")
 
     def add_media_file(
         self, path, media_type, duration_seconds, size_bytes, modified_ns,
@@ -385,6 +401,158 @@ class Catalog:
             )
         return [found[segment_id] for segment_id in segment_ids]
 
+    def create_sequence_treatments(self, plan_id, treatments):
+        """Persist ordered parent sequences as treatments for a later BIBD."""
+        child_sequences = [
+            treatment["ordered_children"] for treatment in treatments
+        ]
+        if any(not children for children in child_sequences):
+            raise ValueError("a sequence treatment must contain children")
+        if child_sequences:
+            self.expand_virtual_sequences(
+                child_sequences, plan_id=plan_id
+            )
+
+        with self.connection() as connection:
+            plan = connection.execute(
+                "SELECT plan_id FROM beat_grid_plans WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if plan is None:
+                raise KeyError("unknown beat-grid plan: {}".format(plan_id))
+            for treatment in treatments:
+                source_design_id = treatment["source_design_id"]
+                design = connection.execute(
+                    """SELECT designs.design_id
+                       FROM designs
+                       JOIN design_segment_plans USING(design_id)
+                       WHERE designs.design_id = ? AND plan_id = ?""",
+                    (source_design_id, plan_id),
+                ).fetchone()
+                if design is None:
+                    raise KeyError(
+                        "source design does not belong to plan: {}".format(
+                            source_design_id
+                        )
+                    )
+                source_candidate_id = treatment.get("source_candidate_id")
+                if source_candidate_id is not None:
+                    candidate = connection.execute(
+                        """SELECT design_id, ordered_clip_ids_json
+                           FROM candidates WHERE candidate_id = ?""",
+                        (source_candidate_id,),
+                    ).fetchone()
+                    if candidate is None:
+                        raise KeyError(
+                            "unknown source candidate: {}".format(
+                                source_candidate_id
+                            )
+                        )
+                    if candidate["design_id"] != source_design_id:
+                        raise ValueError(
+                            "source candidate does not belong to source design"
+                        )
+                    if json.loads(candidate["ordered_clip_ids_json"]) != list(
+                        treatment["ordered_children"]
+                    ):
+                        raise ValueError(
+                            "sequence treatment children must preserve the "
+                            "source candidate's order"
+                        )
+                connection.execute(
+                    """INSERT INTO sequence_treatments
+                       (treatment_id, plan_id, source_design_id,
+                        source_candidate_id, ordered_children_json)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (
+                        treatment["treatment_id"],
+                        plan_id,
+                        source_design_id,
+                        source_candidate_id,
+                        json.dumps(list(treatment["ordered_children"])),
+                    ),
+                )
+        return [item["treatment_id"] for item in treatments]
+
+    def expand_virtual_treatments(self, treatment_ids, plan_id=None):
+        """Expand hierarchical sequence treatments to source segment IDs."""
+        return self.expand_virtual_sequences(
+            [treatment_ids], plan_id=plan_id
+        )[0]
+
+    def expand_virtual_sequences(self, sequences, plan_id=None):
+        """Expand many ordered treatments with one catalog lookup."""
+        sequences = list(sequences)
+        if not sequences:
+            return []
+        all_treatment_ids = list(dict.fromkeys(
+            treatment_id
+            for sequence in sequences
+            for treatment_id in sequence
+        ))
+        if not all_treatment_ids:
+            return [[] for _ in sequences]
+        with self.connection() as connection:
+            if plan_id is None:
+                plan_rows = connection.execute(
+                    """SELECT plan_id FROM virtual_segments
+                       WHERE segment_id = ?
+                       UNION
+                       SELECT plan_id FROM sequence_treatments
+                       WHERE treatment_id = ?""",
+                    (all_treatment_ids[0], all_treatment_ids[0]),
+                ).fetchall()
+                plan_ids = {row["plan_id"] for row in plan_rows}
+                if len(plan_ids) != 1:
+                    raise ValueError(
+                        "all sequence treatments must belong to one plan"
+                    )
+                plan_id = next(iter(plan_ids))
+            segments = {
+                row["segment_id"]
+                for row in connection.execute(
+                    """SELECT segment_id FROM virtual_segments
+                       WHERE plan_id = ?""",
+                    (plan_id,),
+                )
+            }
+            children_by_treatment = {
+                row["treatment_id"]: json.loads(
+                    row["ordered_children_json"]
+                )
+                for row in connection.execute(
+                    """SELECT treatment_id, ordered_children_json
+                       FROM sequence_treatments WHERE plan_id = ?""",
+                    (plan_id,),
+                )
+            }
+
+        def expand(treatment_id, ancestors):
+            if treatment_id in segments:
+                return [treatment_id]
+            if treatment_id in ancestors:
+                raise ValueError("sequence treatments contain a cycle")
+            children = children_by_treatment.get(treatment_id)
+            if children is None:
+                raise KeyError(
+                    "unknown virtual or sequence treatment: {}".format(
+                        treatment_id
+                    )
+                )
+            next_ancestors = ancestors | {treatment_id}
+            expanded = []
+            for child_id in children:
+                expanded.extend(expand(child_id, next_ancestors))
+            return expanded
+
+        expanded_sequences = []
+        for sequence in sequences:
+            expanded = []
+            for treatment_id in sequence:
+                expanded.extend(expand(treatment_id, set()))
+            expanded_sequences.append(expanded)
+        return expanded_sequences
+
     def add_clip(
         self, media_id, ordinal, start_seconds, duration_seconds, path,
         media_type, size_bytes, clip_id=None,
@@ -533,18 +701,30 @@ class Catalog:
                 raise KeyError("unknown beat-grid plan: {}".format(plan_id))
             if plan["media_type"] != media_type:
                 raise ValueError("plan media_type does not match design")
-            segments = connection.execute(
-                """SELECT segment_id, plan_id FROM virtual_segments
-                   WHERE segment_id IN ({})""".format(placeholders),
-                tuple(treatment_segment_ids),
-            ).fetchall()
-            if len(segments) != len(treatment_segment_ids):
-                raise ValueError(
-                    "every treatment segment must exist in the catalog"
+            segment_ids = {
+                row["segment_id"]
+                for row in connection.execute(
+                    """SELECT segment_id FROM virtual_segments
+                       WHERE segment_id IN ({}) AND plan_id = ?""".format(
+                        placeholders
+                    ),
+                    tuple(treatment_segment_ids) + (plan_id,),
                 )
-            if any(row["plan_id"] != plan_id for row in segments):
+            }
+            sequence_ids = {
+                row["treatment_id"]
+                for row in connection.execute(
+                    """SELECT treatment_id FROM sequence_treatments
+                       WHERE treatment_id IN ({}) AND plan_id = ?""".format(
+                        placeholders
+                    ),
+                    tuple(treatment_segment_ids) + (plan_id,),
+                )
+            }
+            if len(segment_ids | sequence_ids) != len(treatment_segment_ids):
                 raise ValueError(
-                    "all treatment segments must belong to the selected plan"
+                    "every treatment must be a segment or sequence from the "
+                    "selected plan"
                 )
             connection.execute(
                 """INSERT INTO designs
@@ -637,6 +817,47 @@ class Catalog:
                 ))
                 for row in rows
             ]
+
+    def list_candidate_review_rows(self, design_id):
+        with self.connection() as connection:
+            rows = connection.execute(
+                """SELECT candidates.*,
+                          candidate_judgments.outcome AS judgment
+                   FROM candidates
+                   LEFT JOIN candidate_judgments USING(candidate_id)
+                   WHERE design_id = ?
+                   ORDER BY candidate_id""",
+                (design_id,),
+            )
+            review_rows = []
+            for row in rows:
+                candidate = dict(row)
+                candidate["ordered_clip_ids"] = json.loads(
+                    candidate["ordered_clip_ids_json"]
+                )
+                candidate["outcome"] = candidate.pop("judgment")
+                review_rows.append(candidate)
+            return review_rows
+
+    def record_candidate_good(self, candidate_id):
+        with self.connection() as connection:
+            candidate = connection.execute(
+                "SELECT candidate_id FROM candidates WHERE candidate_id = ?",
+                (candidate_id,),
+            ).fetchone()
+            if candidate is None:
+                raise KeyError(
+                    "unknown candidate id: {}".format(candidate_id)
+                )
+            connection.execute(
+                """INSERT INTO candidate_judgments
+                   (candidate_id, outcome)
+                   VALUES (?, 'good')
+                   ON CONFLICT(candidate_id) DO UPDATE SET
+                       outcome = 'good',
+                       reviewed_at = CURRENT_TIMESTAMP""",
+                (candidate_id,),
+            )
 
     def update_candidate_status(self, candidate_id, status):
         if status not in ("pending", "rendered", "judged"):

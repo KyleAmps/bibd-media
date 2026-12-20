@@ -1,4 +1,4 @@
-"""Beat-grid planning and on-demand comparison GUI."""
+"""Beat-grid planning and individual sequence-review GUI."""
 
 import json
 from pathlib import Path
@@ -11,10 +11,11 @@ import time
 
 from bibd_media.catalog import Catalog
 from bibd_media.config import load_config, nested
-from bibd_media.ffmpeg import missing_ffmpeg_tools
+from bibd_media.ffmpeg import missing_ffmpeg_tools, subprocess_creation_flags
 from bibd_media.memory import minimum_free_ram_mb_for_media_type
 from bibd_media.planning import (
     create_beat_grid_design,
+    create_sequence_refinement_design,
     summarize_candidate_segments,
 )
 from bibd_media.segments import segment_duration_seconds
@@ -32,7 +33,7 @@ except ImportError:
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = PROJECT_ROOT / "configs" / "example.yaml"
-COMPARISON_PAGE_SIZE = 100
+CANDIDATE_PAGE_SIZE = 100
 
 
 class GuiRunError(RuntimeError):
@@ -47,9 +48,9 @@ def _resolve_project_path(value):
 
 
 def _time_label(seconds):
-    minutes = int(seconds // 60)
-    remainder = seconds - minutes * 60
-    return "{:02d}:{:04.1f}".format(minutes, remainder)
+    total_seconds = max(0, int(round(float(seconds))))
+    minutes, remainder = divmod(total_seconds, 60)
+    return "{:02d}:{:02d}".format(minutes, remainder)
 
 
 def _elapsed_label(seconds):
@@ -57,7 +58,7 @@ def _elapsed_label(seconds):
     return "{}m {:02d}s".format(elapsed // 60, elapsed % 60)
 
 
-def _comparison_page(rows, page_index, page_size=COMPARISON_PAGE_SIZE):
+def _candidate_page(rows, page_index, page_size=CANDIDATE_PAGE_SIZE):
     if page_size < 1:
         raise ValueError("page_size must be positive")
     page_count = max(1, (len(rows) + page_size - 1) // page_size)
@@ -69,14 +70,46 @@ def _comparison_page(rows, page_index, page_size=COMPARISON_PAGE_SIZE):
 
 
 def _sequence_label(segments, source_aliases):
-    return " → ".join(
-        "{} {}+{}s".format(
+    return "; ".join(
+        "{}. {} — {}".format(
+            index,
             source_aliases[segment["media_id"]],
             _time_label(segment["start_seconds"]),
-            round(segment["duration_seconds"], 2),
         )
-        for segment in segments
+        for index, segment in enumerate(segments, start=1)
     )
+
+
+def _candidate_rows(catalog, design_id, plan_details):
+    candidates = catalog.list_candidate_review_rows(design_id)
+    descriptions = summarize_candidate_segments(catalog, candidates)
+    source_aliases = {
+        source["media_id"]: "Source {:02d}".format(index)
+        for index, source in enumerate(plan_details["sources"], start=1)
+    }
+    rows = []
+    for index, candidate in enumerate(candidates, start=1):
+        candidate_id = candidate["candidate_id"]
+        rows.append({
+            "candidate_id": candidate_id,
+            "number": index,
+            "label": _sequence_label(
+                descriptions[candidate_id], source_aliases
+            ),
+            "outcome": candidate["outcome"],
+        })
+    return candidates, rows
+
+
+def _candidate_label(catalog, candidate, plan_details):
+    description = summarize_candidate_segments(catalog, [candidate])[
+        candidate["candidate_id"]
+    ]
+    source_aliases = {
+        source["media_id"]: "Source {:02d}".format(index)
+        for index, source in enumerate(plan_details["sources"], start=1)
+    }
+    return _sequence_label(description, source_aliases)
 
 
 class MediaPlanGUI:
@@ -102,20 +135,26 @@ class MediaPlanGUI:
         self.current_progress_detail = ""
         self.pending_sources = None
         self.pending_detection = None
+        self.pending_source_directory = None
+        self.pending_media_type = None
         self.plan_id = None
         self.design_id = None
-        self.session_id = None
         self.candidates = {}
-        self.comparisons = {}
         self.rows = {}
-        self.comparison_rows = []
-        self.comparison_page_index = 0
-        self.active_comparison_id = None
+        self.candidate_rows = []
+        self.candidate_page_index = 0
+        self.level = 1
+        self.terminal_level = False
+        self.workflow_finished = False
+        self.collection_finalized = False
+        self.final_candidate_id = None
+        self.active_candidate_id = None
         self.active_rendered = None
-        self.active_renderer = None
+        self.sequence_preview_context = None
         self.vlc_module = None
         self.vlc_instance = None
         self.vlc_player = None
+        self.vlc_surface = None
 
         self.path_var = tk.StringVar()
         self.media_type_var = tk.StringVar(value="audio")
@@ -124,18 +163,28 @@ class MediaPlanGUI:
         self.subdivision_var = tk.StringVar(value="4")
         self.units_var = tk.StringVar(value="16")
         self.plane_order_var = tk.StringVar(value="2")
-        self.ordering_var = tk.StringVar(value="cyclic")
+        self.ordering_var = tk.StringVar(value="fixed")
         self.status_var = tk.StringVar(value="Choose a project folder.")
-        self.bpm_note_var = tk.StringVar(value="")
+        self.bpm_note_var = tk.StringVar(
+            value=(
+                "Enter and confirm a BPM, or scan the folder to detect one "
+                "and build a new plan."
+            )
+        )
         self.player_status_var = tk.StringVar(
-            value="Select a comparison row to render and preview it."
+            value="Select a sequence row to render and preview it."
         )
         self._build_window()
+        self.path_var.trace_add("write", self._update_bpm_controls)
+        self.bpm_var.trace_add("write", self._update_bpm_controls)
+        self._update_bpm_controls()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(150, self._poll_events)
 
     def _build_window(self):
-        self.root.title("bibd-media — beat-grid planner")
+        self.root.title(
+            "Balanced Incomplete Media Block Observer (B.I.M.B.O.)"
+        )
         self.root.geometry("1060x760")
         self.root.minsize(820, 620)
         main = ttk.Frame(self.root, padding=14)
@@ -147,7 +196,10 @@ class MediaPlanGUI:
         ).pack(anchor="w")
         ttk.Label(
             main,
-            text="Plan the design first, then select comparisons to review.",
+            text=(
+                "Plan the design, preview each sequence, mark good ones, "
+                "then refine by joining the retained sequences."
+            ),
             wraplength=1000,
         ).pack(anchor="w", pady=(3, 7))
 
@@ -219,7 +271,7 @@ class MediaPlanGUI:
         ttk.Spinbox(
             settings, from_=1, to=64, textvariable=self.units_var, width=8
         ).grid(row=1, column=2, sticky="w", padx=(0, 12))
-        ttk.Label(settings, text="Projective plane q").grid(
+        ttk.Label(settings, text="Starting size (q)").grid(
             row=0, column=3, sticky="w"
         )
         self.plane_order_box = ttk.Combobox(
@@ -230,15 +282,12 @@ class MediaPlanGUI:
             width=6,
         )
         self.plane_order_box.grid(row=1, column=3, sticky="w", padx=(0, 12))
-        ttk.Label(settings, text="Position group").grid(
+        ttk.Label(settings, text="Sequence order").grid(
             row=0, column=4, sticky="w"
         )
-        ttk.Combobox(
+        ttk.Label(
             settings,
-            textvariable=self.ordering_var,
-            values=("cyclic", "dihedral"),
-            state="readonly",
-            width=11,
+            text="Automatic",
         ).grid(row=1, column=4, sticky="w", padx=(0, 12))
         ttk.Label(settings, text="BPM scan (sec)").grid(
             row=0, column=5, sticky="w"
@@ -251,7 +300,7 @@ class MediaPlanGUI:
             width=7,
         ).grid(row=1, column=5, sticky="w", padx=(0, 12))
         self.analyze_button = ttk.Button(
-            settings, text="Analyze and detect BPM",
+            settings, text="Scan folder / detect BPM",
             command=self._start_analysis,
         )
         self.analyze_button.grid(row=1, column=6, sticky="ew")
@@ -308,8 +357,8 @@ class MediaPlanGUI:
         self._set_design_preview([
             (
                 "Design not created",
-                "Analyze the source folder, confirm the project BPM, then "
-                "build the BIBD preview.",
+                "Detect BPM or confirm a manual BPM to build the "
+                "BIBD preview.",
             ),
         ])
 
@@ -318,7 +367,7 @@ class MediaPlanGUI:
         )
         self.review_split.pack(fill="both", expand=True)
         reviews = ttk.LabelFrame(
-            self.review_split, text="Proposed comparisons", padding=7
+            self.review_split, text="Sequence candidates", padding=7
         )
         player = ttk.LabelFrame(
             self.review_split, text="In-window media preview", padding=8
@@ -330,24 +379,40 @@ class MediaPlanGUI:
         self.previous_page_button = ttk.Button(
             pager,
             text="Previous",
-            command=lambda: self._change_comparison_page(-1),
+            command=lambda: self._change_candidate_page(-1),
             state="disabled",
         )
         self.previous_page_button.pack(side="left")
-        self.page_label = ttk.Label(pager, text="No comparisons")
+        self.page_label = ttk.Label(pager, text="No sequences")
         self.page_label.pack(side="left", padx=8)
         self.next_page_button = ttk.Button(
             pager,
             text="Next",
-            command=lambda: self._change_comparison_page(1),
+            command=lambda: self._change_candidate_page(1),
             state="disabled",
         )
         self.next_page_button.pack(side="left")
-        self.render_button = ttk.Button(
-            pager, text="Render selected",
-            command=self._render_selected, state="disabled",
+        self.refine_button = ttk.Button(
+            pager,
+            text="Build next level from good sequences",
+            command=self._refine_from_good,
+            state="disabled",
         )
-        self.render_button.pack(side="right")
+        self.refine_button.pack(side="left", padx=(8, 0))
+        self.finish_button = ttk.Button(
+            pager,
+            text="Finish / exit options",
+            command=self._show_finish_options,
+            state="disabled",
+        )
+        self.finish_button.pack(side="left", padx=(5, 0))
+        self.play_final_button = ttk.Button(
+            pager,
+            text="Play final sequence",
+            command=self._preview_final_sequence,
+            state="disabled",
+        )
+        self.play_final_button.pack(side="left", padx=(5, 0))
 
         self.player_status_label = ttk.Label(
             player,
@@ -364,16 +429,11 @@ class MediaPlanGUI:
 
         controls = ttk.Frame(player)
         controls.pack(fill="x", pady=(0, 5))
-        self.play_a_button = ttk.Button(
-            controls, text="Play A", command=lambda: self._play("a"),
+        self.play_current_button = ttk.Button(
+            controls, text="Play current media", command=self._play_current,
             state="disabled",
         )
-        self.play_a_button.pack(side="left", padx=(8, 0))
-        self.play_b_button = ttk.Button(
-            controls, text="Play B", command=lambda: self._play("b"),
-            state="disabled",
-        )
-        self.play_b_button.pack(side="left", padx=(5, 12))
+        self.play_current_button.pack(side="left")
         self.pause_button = ttk.Button(
             controls, text="Pause / resume",
             command=self._pause_playback, state="disabled",
@@ -387,48 +447,27 @@ class MediaPlanGUI:
 
         results = ttk.Frame(player)
         results.pack(fill="x")
-        self.good_a_button = ttk.Button(
-            results, text="A good / B bad",
-            command=lambda: self._record_outcome("a"), state="disabled",
+        self.good_button = ttk.Button(
+            results, text="Good",
+            command=self._record_candidate_good, state="disabled",
         )
-        self.good_a_button.pack(side="left", fill="x", expand=True)
-        self.good_b_button = ttk.Button(
-            results, text="B good / A bad",
-            command=lambda: self._record_outcome("b"), state="disabled",
-        )
-        self.good_b_button.pack(
-            side="left", padx=(5, 0), fill="x", expand=True
-        )
-        self.tie_button = ttk.Button(
-            results, text="Tie",
-            command=lambda: self._record_outcome("tie"), state="disabled",
-        )
-        self.tie_button.pack(
-            side="left", padx=(5, 0), fill="x", expand=True
-        )
-        self.dismiss_button = ttk.Button(
-            player, text="Discard preview",
-            command=self._dismiss_preview, state="disabled",
-        )
-        self.dismiss_button.pack(fill="x", pady=(6, 0))
+        self.good_button.pack(side="left", fill="x", expand=True)
         table_frame = ttk.Frame(reviews)
         table_frame.pack(fill="both", expand=True)
         table_frame.rowconfigure(0, weight=1)
         table_frame.columnconfigure(0, weight=1)
         self.table = ttk.Treeview(
             table_frame,
-            columns=("number", "candidate_a", "candidate_b", "result"),
+            columns=("number", "sequence", "result"),
             show="headings",
             selectmode="browse",
             height=15,
         )
         self.table.heading("number", text="#")
-        self.table.heading("candidate_a", text="Sequence A (virtual segments)")
-        self.table.heading("candidate_b", text="Sequence B (virtual segments)")
-        self.table.heading("result", text="Saved result")
+        self.table.heading("sequence", text="Sequence (sources at MM:SS)")
+        self.table.heading("result", text="Decision")
         self.table.column("number", width=48, stretch=False, anchor="center")
-        self.table.column("candidate_a", width=340, minwidth=150)
-        self.table.column("candidate_b", width=340, minwidth=150)
+        self.table.column("sequence", width=340, minwidth=150)
         self.table.column("result", width=130, stretch=False)
         self.table.grid(row=0, column=0, sticky="nsew")
         table_y_scroll = ttk.Scrollbar(
@@ -443,7 +482,7 @@ class MediaPlanGUI:
             yscrollcommand=table_y_scroll.set,
             xscrollcommand=table_x_scroll.set,
         )
-        self.table.bind("<<TreeviewSelect>>", self._comparison_selected)
+        self.table.bind("<<TreeviewSelect>>", self._candidate_selected)
 
     def _set_design_preview(self, sections):
         self.design_preview.configure(state="normal")
@@ -460,6 +499,21 @@ class MediaPlanGUI:
         if self.plane_order_var.get() not in orders:
             self.plane_order_var.set("2")
 
+    def _update_bpm_controls(self, *_args):
+        if not hasattr(self, "confirm_button"):
+            return
+        raw_directory = self.path_var.get().strip()
+        directory = Path(raw_directory).expanduser()
+        can_confirm = bool(
+            raw_directory and self.bpm_var.get().strip()
+            and directory.is_dir()
+            and not self.busy
+            and not self.closing
+        )
+        self.confirm_button.configure(
+            state="normal" if can_confirm else "disabled"
+        )
+
     def _browse(self):
         selected = filedialog.askdirectory(
             title="Choose a folder containing project media",
@@ -468,38 +522,71 @@ class MediaPlanGUI:
         if selected:
             self.path_var.set(selected)
 
+    def _reset_review(self):
+        context = self.sequence_preview_context
+        if context is not None:
+            self._close_sequence_preview(context["window"])
+        if self.active_rendered is not None:
+            self._clear_candidate_preview()
+        self.plan_id = None
+        self.design_id = None
+        self.candidates = {}
+        self.rows = {}
+        self.candidate_rows = []
+        self.candidate_page_index = 0
+        self.level = 1
+        self.terminal_level = False
+        self.workflow_finished = False
+        self.collection_finalized = False
+        self.final_candidate_id = None
+        self._populate_candidate_page()
+        self.notebook.tab(self.review_tab, state="disabled")
+        self._set_design_preview([
+            (
+                "Design not created",
+                "Detect BPM or confirm a manual BPM to start a new design.",
+            ),
+        ])
+
     def _start_analysis(self):
-        directory = Path(self.path_var.get()).expanduser()
-        if not directory.is_dir():
+        if self.busy:
+            return
+        raw_directory = self.path_var.get().strip()
+        directory = Path(raw_directory).expanduser()
+        if not raw_directory or not directory.is_dir():
             messagebox.showerror(
                 "Choose a folder", "Enter or browse to an existing media folder."
             )
             return
-        if self.active_rendered is not None:
-            self._dismiss_preview()
-        raw_bpm = self.bpm_var.get().strip()
         try:
-            manual_bpm = float(raw_bpm) if raw_bpm else None
             analysis_seconds = int(self.detection_seconds_var.get())
         except ValueError:
             messagebox.showerror(
                 "Invalid BPM scan",
-                "BPM must be numeric and scan duration must be selected.",
+                "Scan duration must be selected.",
             )
             return
+        self._reset_review()
+        self.pending_sources = None
+        self.pending_detection = None
+        self.pending_source_directory = None
+        self.pending_media_type = None
         self._start_worker(
             self._analyze_sources,
             directory.resolve(),
             self.media_type_var.get(),
-            manual_bpm,
+            None,
             analysis_seconds,
         )
 
     def _confirm_bpm(self):
-        if not self.pending_sources:
+        if self.busy:
+            return
+        directory = Path(self.path_var.get()).expanduser()
+        if not directory.is_dir():
             messagebox.showerror(
-                "Analyze sources first",
-                "Run source analysis before confirming the BPM.",
+                "Choose a folder",
+                "Enter or browse to an existing media folder.",
             )
             return
         try:
@@ -511,25 +598,49 @@ class MediaPlanGUI:
         except (TypeError, ValueError) as error:
             messagebox.showerror("Invalid beat-grid settings", str(error))
             return
-        detection = self.pending_detection or {}
+        media_type = self.media_type_var.get()
+        sources_match = bool(
+            self.pending_sources
+            and self.pending_source_directory
+            == str(directory.resolve())
+            and self.pending_media_type == media_type
+        )
+        self._reset_review()
+        if sources_match:
+            detection = self.pending_detection or {}
+            self._start_worker(
+                self._build_plan,
+                self.pending_sources,
+                media_type,
+                bpm,
+                subdivisions,
+                units,
+                plane_order,
+                self.ordering_var.get(),
+                detection.get("media_id"),
+                detection.get("bpm"),
+                detection.get("score"),
+            )
+            return
+        self.pending_sources = None
+        self.pending_detection = None
+        self.pending_source_directory = None
+        self.pending_media_type = None
         self._start_worker(
-            self._build_plan,
-            self.pending_sources,
-            self.media_type_var.get(),
+            self._build_manual_plan_from_directory,
+            directory.resolve(),
+            media_type,
             bpm,
             subdivisions,
             units,
             plane_order,
             self.ordering_var.get(),
-            detection.get("media_id"),
-            detection.get("bpm"),
-            detection.get("score"),
         )
 
-    def _start_worker(self, target, *args):
+    def _start_worker(self, target, *args, require_ffmpeg=True):
         if self.busy:
             return
-        missing = missing_ffmpeg_tools()
+        missing = missing_ffmpeg_tools() if require_ffmpeg else []
         if missing:
             message = (
                 "Required command(s) missing from PATH: {}.\n\n"
@@ -548,7 +659,10 @@ class MediaPlanGUI:
         self.current_progress_detail = ""
         self.analyze_button.configure(state="disabled")
         self.confirm_button.configure(state="disabled")
-        self.render_button.configure(state="disabled")
+        self.refine_button.configure(state="disabled")
+        self.finish_button.configure(state="disabled")
+        if hasattr(self, "play_final_button"):
+            self.play_final_button.configure(state="disabled")
         if self.plan_id is not None:
             self.table.state(["disabled"])
         self.progress.configure(mode="indeterminate", value=0)
@@ -575,6 +689,7 @@ class MediaPlanGUI:
             text=True,
             check=False,
             shell=False,
+            creationflags=subprocess_creation_flags(),
         )
         if completed.returncode:
             raise GuiRunError(
@@ -589,22 +704,28 @@ class MediaPlanGUI:
                 "CLI returned invalid JSON: {}".format(error)
             ) from error
 
+    def _ingest_sources(self, directory, media_type):
+        result = self._run_cli([
+            "ingest",
+            "--database",
+            str(self.database),
+            "--media-type",
+            media_type,
+            str(directory),
+        ])
+        sources = result["ingested"]
+        if not sources:
+            raise GuiRunError("No supported source files were found.")
+        return sources, result.get("skipped", [])
+
     def _analyze_sources(
         self, directory, media_type, manual_bpm, analysis_seconds
     ):
         try:
             self._emit({"kind": "stage", "text": "Probing source files"})
-            result = self._run_cli([
-                "ingest",
-                "--database",
-                str(self.database),
-                "--media-type",
-                media_type,
-                str(directory),
-            ])
-            sources = result["ingested"]
-            if not sources:
-                raise GuiRunError("No supported source files were found.")
+            sources, skipped = self._ingest_sources(
+                directory, media_type
+            )
             detection = None
             if manual_bpm is None:
                 self._emit({
@@ -622,8 +743,46 @@ class MediaPlanGUI:
                 "sources": sources,
                 "manual_bpm": manual_bpm,
                 "detection": detection,
-                "skipped": result.get("skipped", []),
+                "skipped": skipped,
+                "source_directory": str(Path(directory).resolve()),
+                "media_type": media_type,
             })
+        except (
+            GuiRunError, OSError, RuntimeError, ValueError, KeyError,
+            sqlite3.Error, subprocess.SubprocessError,
+        ) as error:
+            self._emit({"kind": "error", "text": str(error)})
+
+    def _build_manual_plan_from_directory(
+        self,
+        directory,
+        media_type,
+        bpm,
+        subdivisions,
+        units,
+        plane_order,
+        ordering_mode,
+    ):
+        try:
+            self._emit({
+                "kind": "stage",
+                "text": "Registering sources for the manually confirmed BPM",
+            })
+            sources, _skipped = self._ingest_sources(
+                directory, media_type
+            )
+            self._build_plan(
+                sources,
+                media_type,
+                bpm,
+                subdivisions,
+                units,
+                plane_order,
+                ordering_mode,
+                None,
+                None,
+                None,
+            )
         except (
             GuiRunError, OSError, RuntimeError, ValueError, KeyError,
             sqlite3.Error, subprocess.SubprocessError,
@@ -653,6 +812,9 @@ class MediaPlanGUI:
                 catalog.get_media_file(source["media_id"])
                 for source in sources
             ]
+            ordering_mode = (
+                "all_permutations" if len(registered) < 10 else "fixed"
+            )
             plan = create_beat_grid_design(
                 catalog,
                 registered,
@@ -668,42 +830,67 @@ class MediaPlanGUI:
                 proxy_path=str(self.proxy_folder),
             )
             plan_details = catalog.get_beat_grid_plan(plan["plan_id"])
-            candidates = catalog.list_candidates(plan["design_id"])
-            comparisons = catalog.list_comparisons(plan["session_id"])
-            descriptions = summarize_candidate_segments(catalog, candidates)
-            source_aliases = {
-                source["media_id"]: "Source {:02d}".format(index)
-                for index, source in enumerate(
-                    plan_details["sources"], start=1
-                )
-            }
-            candidate_map = {
-                candidate["candidate_id"]: candidate
-                for candidate in candidates
-            }
-            rows = []
-            for index, comparison in enumerate(comparisons, start=1):
-                candidate_a = comparison["candidate_a"]
-                candidate_b = comparison["candidate_b"]
-                rows.append({
-                    "comparison_id": comparison["comparison_id"],
-                    "number": index,
-                    "candidate_a": candidate_a,
-                    "candidate_b": candidate_b,
-                    "label_a": _sequence_label(
-                        descriptions[candidate_a], source_aliases
-                    ),
-                    "label_b": _sequence_label(
-                        descriptions[candidate_b], source_aliases
-                    ),
-                    "outcome": comparison["outcome"],
-                })
+            candidates, rows = _candidate_rows(
+                catalog,
+                plan["design_id"],
+                plan_details,
+            )
             self._emit({
                 "kind": "plan_ready",
                 "plan": plan,
                 "plan_details": plan_details,
                 "rows": rows,
-                "candidate_count": len(candidate_map),
+                "candidate_count": len(candidates),
+            })
+        except (
+            GuiRunError, OSError, RuntimeError, ValueError, KeyError,
+            sqlite3.Error, subprocess.SubprocessError,
+        ) as error:
+            self._emit({"kind": "error", "text": str(error)})
+
+    def _build_next_level(
+        self, plan_id, parent_design_id, winner_ids, ordering_mode, level
+    ):
+        try:
+            self._emit({
+                "kind": "stage",
+                "text": "Building level {} from good sequences".format(level),
+            })
+            catalog = Catalog(self.database)
+            result = create_sequence_refinement_design(
+                catalog,
+                plan_id,
+                parent_design_id,
+                winner_ids,
+                ordering_mode=ordering_mode,
+            )
+            if result["complete"]:
+                plan_details = catalog.get_beat_grid_plan(plan_id)
+                final_candidate = result["final_candidate"]
+                self._emit({
+                    "kind": "refinement_complete",
+                    "result": result,
+                    "final_candidate": final_candidate,
+                    "level": level - 1,
+                    "final_label": _candidate_label(
+                        catalog, final_candidate, plan_details
+                    ),
+                })
+                return
+            plan_details = catalog.get_beat_grid_plan(plan_id)
+            candidates, rows = _candidate_rows(
+                catalog,
+                result["design_id"],
+                plan_details,
+            )
+            self._emit({
+                "kind": "refinement_ready",
+                "result": result,
+                "plan_details": plan_details,
+                "rows": rows,
+                "candidates": candidates,
+                "level": level,
+                "winner_count": result["treatment_count"],
             })
         except (
             GuiRunError, OSError, RuntimeError, ValueError, KeyError,
@@ -749,74 +936,49 @@ class MediaPlanGUI:
         else:
             self._emit({"kind": "stage", "text": progress})
 
-    def _render_selected(self):
+    def _render_selected_candidate(self):
         selection = self.table.selection()
         if not selection:
             messagebox.showinfo(
-                "Select a comparison", "Choose a comparison row first."
+                "Select a sequence", "Choose a sequence row first."
             )
             return
-        comparison_id = selection[0]
-        comparison = self.comparisons[comparison_id]
-        if comparison["outcome"] is not None:
-            messagebox.showinfo(
-                "Comparison already recorded",
-                "This proposed comparison already has a saved result.",
-            )
-            return
+        candidate_id = selection[0]
+        candidate = self.candidates[candidate_id]
         if (
-            self.active_comparison_id == comparison_id
+            self.active_candidate_id == candidate_id
             and self.active_rendered is not None
         ):
             return
         if self.active_rendered is not None:
-            messagebox.showinfo(
-                "Finish or dismiss the active comparison",
-                "Record its result or dismiss the preview before rendering "
-                "another comparison.",
-            )
-            return
-        candidate_a = self.candidates[comparison["candidate_a"]]
-        candidate_b = self.candidates[comparison["candidate_b"]]
+            self._clear_candidate_preview()
         self._start_worker(
-            self._render_comparison,
-            comparison_id,
-            comparison["candidate_a"],
-            candidate_a["ordered_clip_ids"],
-            comparison["candidate_b"],
-            candidate_b["ordered_clip_ids"],
+            self._render_candidate,
+            candidate_id,
+            candidate["ordered_clip_ids"],
             self.plan_id,
             self.media_type_var.get(),
         )
+        if self.busy:
+            self.player_status_var.set("Rendering the selected sequence...")
+            self._update_refinement_controls()
 
-    def _render_comparison(
-        self,
-        comparison_id,
-        candidate_a_id,
-        segments_a,
-        candidate_b_id,
-        segments_b,
-        plan_id,
-        media_type,
+    def _render_candidate(
+        self, candidate_id, ordered_clip_ids, plan_id, media_type
     ):
         try:
             self._emit({
                 "kind": "stage",
-                "text": "Rendering only the selected A/B sequences",
+                "text": "Rendering the selected sequence preview",
             })
             renderer = self._renderer(plan_id, media_type)
-            rendered = renderer.render_comparison(
-                comparison_id,
-                candidate_a_id,
-                segments_a,
-                candidate_b_id,
-                segments_b,
+            path = renderer.render_candidate(
+                candidate_id, ordered_clip_ids
             )
             self._emit({
-                "kind": "comparison_ready",
-                "comparison_id": comparison_id,
-                "renderer": renderer,
-                "rendered": rendered,
+                "kind": "candidate_ready",
+                "candidate_id": candidate_id,
+                "path": path,
             })
         except (
             GuiRunError, OSError, RuntimeError, ValueError, KeyError,
@@ -864,6 +1026,8 @@ class MediaPlanGUI:
             self.analyze_button.configure(state="normal")
             self.pending_sources = event["sources"]
             self.pending_detection = event["detection"]
+            self.pending_source_directory = event["source_directory"]
+            self.pending_media_type = event["media_type"]
             detection = event["detection"]
             if event["manual_bpm"] is not None:
                 self.bpm_var.set(str(event["manual_bpm"]))
@@ -878,7 +1042,8 @@ class MediaPlanGUI:
                 )
                 note = (
                     "Detected {:.1f} BPM from {} (periodicity score {}). "
-                    "Confirm or edit it; tempo estimates can be half/double."
+                    "Building a new plan; estimates can be half/double. "
+                    "Edit the BPM and confirm to rebuild if needed."
                 ).format(
                     detection["bpm"], source_name, detection["score"]
                 )
@@ -903,36 +1068,46 @@ class MediaPlanGUI:
                 if errors:
                     note += " " + "; ".join(errors)
                 self.bpm_note_var.set(note)
-            self.confirm_button.configure(state="normal")
+            self._update_bpm_controls()
             self.status_var.set(
-                "{} media file(s) registered; confirm the project BPM."
+                "{} media file(s) registered."
                 .format(len(self.pending_sources))
             )
+            if (
+                event["manual_bpm"] is None
+                and detection
+                and detection["bpm"] is not None
+            ):
+                self._confirm_bpm()
         elif kind == "plan_ready":
             self.busy = False
             self.progress.stop()
             self.table.state(["!disabled"])
             self.analyze_button.configure(state="normal")
-            self.confirm_button.configure(state="normal")
             self.plan_id = event["plan"]["plan_id"]
             self.design_id = event["plan"]["design_id"]
-            self.session_id = event["plan"]["session_id"]
+            self.ordering_var.set(event["plan"]["order_mode"])
+            self.level = 1
+            self.terminal_level = False
+            self.workflow_finished = False
+            self.collection_finalized = False
+            self.final_candidate_id = None
             self.pending_sources = None
             self.pending_detection = None
+            self.pending_source_directory = None
+            self.pending_media_type = None
+            self._update_bpm_controls()
             self.candidates = {
                 candidate["candidate_id"]: candidate
-                for candidate in Catalog(self.database).list_candidates(
-                    self.design_id
-                )
-            }
-            self.comparisons = {
-                row["comparison_id"]: row for row in event["rows"]
+                for candidate in Catalog(
+                    self.database
+                ).list_candidate_review_rows(self.design_id)
             }
             self.rows = {
-                row["comparison_id"]: row for row in event["rows"]
+                row["candidate_id"]: row for row in event["rows"]
             }
-            self.comparison_rows = event["rows"]
-            self.comparison_page_index = 0
+            self.candidate_rows = event["rows"]
+            self.candidate_page_index = 0
             details = event["plan_details"]
             design = event["plan"]
             parameters = design["parameters"]
@@ -964,64 +1139,257 @@ class MediaPlanGUI:
                 (
                     "Balanced incomplete block design",
                     (
-                        "PG(2,{}) has v={} treatments, b={} blocks, r={} "
+                        "{} uses v={} treatments, b={} blocks, r={} "
                         "replications, block size k={}, and lambda={}. "
-                        "{} virtual segments are available; {} are selected."
+                        "{} complete equal-length segments are available; "
+                        "{} are selected. The starting treatment target was "
+                        "based on {} (v={})."
                     ).format(
-                        self.plane_order_var.get(),
+                        design["support_design"],
                         parameters["v"], parameters["b"], parameters["r"],
                         parameters["k"], parameters["lambda"],
                         design["total_available_segments"],
                         design["selected_segment_count"],
+                        design["requested_support_design"],
+                        design["requested_treatment_count"],
                     ),
                 ),
                 (
-                    "Ordering and review schedule",
+                    "Ordering and individual review",
                     (
-                        "{} ordering creates {} candidates and {} proposed "
-                        "comparisons. Measured ordered-pair coverage is "
-                        "{:.0%}; reverse directions balanced: {}."
-                    ).format(
-                        design["order_mode"],
-                        design["candidate_count"],
-                        design["comparison_count"],
-                        design["ordered_pair_coverage"]["coverage"],
-                        design["ordered_pair_coverage"]["reverse_balanced"],
+                        (
+                            "{} ordering creates {} candidates and {} "
+                            "individual review rows. Only rows marked good "
+                            "continue. Measured ordered-pair "
+                            "coverage is {:.0%}; reverse directions "
+                            "balanced: {}."
+                        ).format(
+                            design["order_mode"],
+                            design["candidate_count"],
+                            design["candidate_review_count"],
+                            design["ordered_pair_coverage"]["coverage"],
+                            design["ordered_pair_coverage"][
+                                "reverse_balanced"
+                            ],
+                        )
+                        if design["ordered_pair_coverage"] is not None
+                        else (
+                            "Ordered-pair coverage is not available for "
+                            "this support design."
+                        )
                     ),
+                ),
+                (
+                    "Equal-duration segments",
+                    (
+                        "Every treatment uses the same {:.3f}-second "
+                        "beat-grid window. Incomplete tails are excluded. "
+                        "When the requested design exceeds the available "
+                        "full windows, the largest supported smaller design "
+                        "is selected automatically."
+                    ).format(design["segment_duration_seconds"]),
                 ),
                 (
                     "Source inventory",
                     "\n".join(source_counts),
                 ),
             ])
-            self._populate_comparison_page()
+            self._populate_candidate_page()
             self.notebook.tab(self.review_tab, state="normal")
             self.notebook.select(self.review_tab)
             self.status_var.set(
-                "Plan saved. Select a row to render its comparison; A will "
-                "play automatically when rendering completes."
+                "Plan saved. Select a row to render and play it; mark "
+                "Good to keep it for the next level."
             )
-            self.render_button.configure(state="normal")
-            self.confirm_button.configure(state="disabled")
-        elif kind == "comparison_ready":
+            self.finish_button.configure(state="normal")
+            self._update_refinement_controls()
+        elif kind == "refinement_ready":
             self.busy = False
             self.progress.stop()
             self.table.state(["!disabled"])
-            self.active_comparison_id = event["comparison_id"]
-            self.active_renderer = event["renderer"]
-            self.active_rendered = event["rendered"]
-            self.status_var.set(
-                "Comparison ready. A plays automatically; switch to B and "
-                "record the preference."
+            self.analyze_button.configure(state="normal")
+            self._update_bpm_controls()
+            self.design_id = event["result"]["design_id"]
+            self.level = event["level"]
+            self.terminal_level = event["result"]["terminal"]
+            self.workflow_finished = False
+            self.final_candidate_id = None
+            self.candidates = {
+                candidate["candidate_id"]: candidate
+                for candidate in event["candidates"]
+            }
+            self.rows = {
+                row["candidate_id"]: row for row in event["rows"]
+            }
+            self.candidate_rows = event["rows"]
+            self.candidate_page_index = 0
+            result = event["result"]
+            parameters = result["parameters"]
+            terminal_note = (
+                " This is the final fusion stage; choosing one result "
+                "completes a single sequence."
+                if result["terminal"] else ""
             )
-            for button in (
-                self.play_a_button, self.play_b_button,
-                self.good_a_button, self.good_b_button, self.tie_button,
-                self.dismiss_button, self.pause_button, self.stop_button,
-            ):
-                button.configure(state="normal")
-            self.render_button.configure(state="normal")
-            self._play("a")
+            self._set_design_preview([
+                (
+                    "Sequence-growth level {}".format(self.level),
+                    (
+                        "{} distinct good sequences from the previous level "
+                        "are now treatments. Each candidate joins two whole "
+                        "parent sequences; BPM {:.1f} and the beat-grid "
+                        "subdivision remain unchanged.{}"
+                    ).format(
+                        event["winner_count"],
+                        event["plan_details"]["plan"]["bpm"],
+                        terminal_note,
+                    ),
+                ),
+                (
+                    (
+                        "Final pair ordering (not a BIBD)"
+                        if result["terminal"]
+                        else "Balanced incomplete block design"
+                    ),
+                    (
+                        (
+                            "The two retained parents are joined in both "
+                            "orders, creating {} candidates and {} individual "
+                            "review rows. This final pair is not a BIBD."
+                        ).format(
+                            result["candidate_count"],
+                            result["candidate_review_count"],
+                        )
+                        if result["terminal"]
+                        else (
+                            "The pairwise BIBD has v={} sequence treatments, "
+                            "b={} blocks, r={} replications, k={}, and "
+                            "lambda={}. It creates {} ordered candidates "
+                            "and {} individual review rows. Only marked-good "
+                            "candidates continue."
+                        ).format(
+                            parameters["v"],
+                            parameters["b"],
+                            parameters["r"],
+                            parameters["k"],
+                            parameters["lambda"],
+                            result["candidate_count"],
+                            result["candidate_review_count"],
+                        )
+                    ),
+                ),
+                (
+                    "Ordered-pair coverage",
+                    (
+                        "Measured directed-pair coverage is {:.0%}; "
+                        "reverse directions balanced: {}."
+                    ).format(
+                        result["ordered_pair_coverage"]["coverage"],
+                        result["ordered_pair_coverage"]["reverse_balanced"],
+                    )
+                    if result["ordered_pair_coverage"] is not None
+                    else (
+                        "The final two good parents are joined in retained "
+                        "order; no ordering comparison is added."
+                    ),
+                ),
+                (
+                    "How the next level is made",
+                    (
+                        "A treatment is one ordered sequence marked good "
+                        "at the prior level. Selecting a new row lazily "
+                        "renders the joined parent sequences for review. "
+                        "No combined output file is created."
+                    ),
+                ),
+            ])
+            self._populate_candidate_page()
+            self.notebook.select(self.review_tab)
+            self.status_var.set(
+                "Level {} is ready: {} good parent sequences; select a "
+                "row to preview a longer sequence.".format(
+                    self.level, event["winner_count"]
+                )
+            )
+            self._update_refinement_controls()
+        elif kind == "refinement_complete":
+            self.busy = False
+            self.progress.stop()
+            self.table.state(["!disabled"])
+            self.analyze_button.configure(state="normal")
+            self._update_bpm_controls()
+            self.workflow_finished = True
+            self.final_candidate_id = event["result"]["final_candidate_id"]
+            self.candidates[self.final_candidate_id] = event[
+                "final_candidate"
+            ]
+            self._set_design_preview([
+                (
+                    "Single sequence reached",
+                    (
+                        "One winning sequence remains after level {}. "
+                        "It joins all retained good parent sequences. "
+                        "This result is represented in the review catalog; "
+                        "no media file was rendered or exported."
+                    ).format(event["level"]),
+                ),
+                (
+                    "BPM and beat grid",
+                    (
+                        "The final sequence retains the original project "
+                        "BPM and subdivision. A low-resolution preview can "
+                        "be rendered on demand; no final media export is made."
+                    ),
+                ),
+            ])
+            self.status_var.set(
+                "A single sequence remains. Choose Finish / exit options; "
+                "no output file has been created."
+            )
+            self._update_refinement_controls()
+        elif kind == "candidate_ready":
+            self.busy = False
+            self.progress.stop()
+            self.table.state(["!disabled"])
+            self.analyze_button.configure(state="normal")
+            self._update_bpm_controls()
+            self.active_candidate_id = event["candidate_id"]
+            self.active_rendered = event["path"]
+            row = self.rows[self.active_candidate_id]
+            self.player_status_var.set(
+                "Sequence ready. Starting playback automatically."
+            )
+            self.play_current_button.configure(state="normal")
+            self.pause_button.configure(state="normal")
+            self.stop_button.configure(state="normal")
+            self.good_button.configure(
+                state="disabled" if row["outcome"] == "good" else "normal"
+            )
+            self._update_refinement_controls()
+            self._play_current()
+        elif kind == "sequence_preview_ready":
+            self.busy = False
+            self.progress.stop()
+            self.table.state(["!disabled"])
+            self.analyze_button.configure(state="normal")
+            self._update_bpm_controls()
+            context = self.sequence_preview_context
+            if context is not None:
+                try:
+                    if context["window"].winfo_exists():
+                        context["table"].state(["!disabled"])
+                        context["play_button"].configure(state="normal")
+                        context["status_var"].set(
+                            "Preview ready. Starting playback."
+                        )
+                        self._play_path(
+                            event["path"],
+                            context["surface"],
+                            context["status_var"],
+                            "Cannot play sequence preview",
+                        )
+                except tk.TclError:
+                    self.sequence_preview_context = None
+            self._update_refinement_controls()
         elif kind == "error":
             self.busy = False
             self.progress.stop()
@@ -1030,72 +1398,470 @@ class MediaPlanGUI:
             self.confirm_button.configure(
                 state="normal" if self.pending_sources else "disabled"
             )
-            self.render_button.configure(
-                state="normal" if self.plan_id else "disabled"
-            )
+            self._update_bpm_controls()
+            if self.sequence_preview_context is not None:
+                context = self.sequence_preview_context
+                context["table"].state(["!disabled"])
+                context["play_button"].configure(state="normal")
+                context["status_var"].set(
+                    "Sequence preview failed: {}".format(event["text"])
+                )
+            self._update_refinement_controls()
             self.status_var.set("The operation stopped with an error.")
             messagebox.showerror("bibd-media", event["text"])
 
-    def _comparison_selected(self, _event=None):
+    def _winning_candidate_ids(self):
+        winners = []
+        seen_sequences = set()
+        if self.final_candidate_id is not None:
+            candidate = self.candidates.get(self.final_candidate_id)
+            if candidate is not None:
+                return [self.final_candidate_id]
+        for row in self.candidate_rows:
+            if row["outcome"] != "good":
+                continue
+            candidate_id = row["candidate_id"]
+            candidate = self.candidates.get(candidate_id)
+            if candidate is None:
+                continue
+            sequence = tuple(candidate["ordered_clip_ids"])
+            if sequence not in seen_sequences:
+                seen_sequences.add(sequence)
+                winners.append(candidate_id)
+        return winners
+
+    def _update_refinement_controls(self):
+        can_finish = bool(
+            getattr(self, "plan_id", None)
+            and not getattr(self, "busy", False)
+            and not getattr(self, "closing", False)
+            and not getattr(self, "collection_finalized", False)
+        )
+        can_refine = bool(
+            can_finish
+            and not getattr(self, "workflow_finished", False)
+            and self._winning_candidate_ids()
+        )
+        if hasattr(self, "finish_button"):
+            self.finish_button.configure(
+                state="normal" if can_finish else "disabled"
+            )
+        if hasattr(self, "play_final_button"):
+            can_play_final = bool(
+                getattr(self, "final_candidate_id", None)
+                and getattr(self, "workflow_finished", False)
+                and not getattr(self, "busy", False)
+                and not getattr(self, "closing", False)
+                and getattr(self, "active_rendered", None) is None
+            )
+            self.play_final_button.configure(
+                state="normal" if can_play_final else "disabled"
+            )
+        if hasattr(self, "refine_button"):
+            self.refine_button.configure(
+                state="normal" if can_refine else "disabled"
+            )
+
+    def _refine_from_good(self):
+        if self.busy or self.workflow_finished:
+            return
+        if self.active_rendered is not None:
+            self._clear_candidate_preview()
+        winner_ids = self._winning_candidate_ids()
+        if not winner_ids:
+            messagebox.showinfo(
+                "No good results yet",
+                "Mark at least one sequence as good before continuing.",
+            )
+            return
+        self._start_worker(
+            self._build_next_level,
+            self.plan_id,
+            self.design_id,
+            winner_ids,
+            self.ordering_var.get(),
+            self.level + 1,
+            require_ffmpeg=False,
+        )
+
+    def _show_finish_options(self):
+        if self.busy:
+            return
+        if self.active_rendered is not None:
+            self._clear_candidate_preview()
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Finish this review")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        body = ttk.Frame(dialog, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(
+            body,
+            text=(
+                "Finish with the distinct sequences marked good at this "
+                "level, or exit without creating a collection."
+            ),
+            wraplength=420,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 10))
+        ttk.Label(
+            body,
+            text=(
+                "No final media files or destination folders are created. "
+                "Good-sequence selections remain in the local catalog."
+            ),
+            wraplength=420,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 12))
+        actions = ttk.Frame(body)
+        actions.pack(fill="x")
+        ttk.Button(
+            actions,
+            text="Finish as collection",
+            command=lambda: self._finish_as_collection(dialog),
+        ).pack(side="left")
+        ttk.Button(
+            actions,
+            text="Exit without collection",
+            command=lambda: self._exit_without_collection(dialog),
+        ).pack(side="left", padx=6)
+        ttk.Button(
+            actions, text="Cancel", command=dialog.destroy
+        ).pack(side="right")
+        dialog.grab_set()
+
+    def _finish_as_collection(self, dialog):
+        winner_ids = self._winning_candidate_ids()
+        if not winner_ids:
+            messagebox.showinfo(
+                "No good results",
+                "This level has no sequences marked good to collect.",
+                parent=dialog,
+            )
+            return
+        try:
+            catalog = Catalog(self.database)
+            plan_details = catalog.get_beat_grid_plan(self.plan_id)
+            self.completed_collection = [
+                {
+                    "candidate_id": candidate_id,
+                    "label": _candidate_label(
+                        catalog,
+                        self.candidates[candidate_id],
+                        plan_details,
+                    ),
+                }
+                for candidate_id in winner_ids
+            ]
+        except (KeyError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror(
+                "Could not build collection preview",
+                str(error),
+                parent=dialog,
+            )
+            return
+        dialog.destroy()
+        self._open_sequence_preview(
+            "Good sequence collection — preview only",
+            (
+                "{} distinct good sequence(s). Select a row to render and "
+                "play its low-resolution preview. No final media files or "
+                "destination folders are created."
+            ).format(len(self.completed_collection)),
+            self.completed_collection,
+        )
+        self.workflow_finished = True
+        self.collection_finalized = True
+        self._update_refinement_controls()
+        self.status_var.set(
+            "Finished as an in-memory collection; no output files were created."
+        )
+
+    def _preview_final_sequence(self, dialog=None):
+        candidate = self.candidates.get(self.final_candidate_id)
+        if candidate is None:
+            messagebox.showerror(
+                "Final sequence unavailable",
+                "The final sequence is missing from the review catalog.",
+                parent=dialog,
+            )
+            return
+        try:
+            catalog = Catalog(self.database)
+            plan_details = catalog.get_beat_grid_plan(self.plan_id)
+            label = _candidate_label(catalog, candidate, plan_details)
+        except (KeyError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror(
+                "Could not load final sequence",
+                str(error),
+                parent=dialog,
+            )
+            return
+        if dialog is not None:
+            dialog.destroy()
+        self._open_sequence_preview(
+            "Final sequence — playback preview",
+            (
+                "Review the final winning sequence. Playback renders a "
+                "low-resolution proxy on demand; it does not export a final "
+                "media file."
+            ),
+            [{
+                "candidate_id": self.final_candidate_id,
+                "label": label,
+            }],
+        )
+
+    def _open_sequence_preview(self, title, description, items):
+        candidate_ids = tuple(
+            item["candidate_id"] for item in items
+        )
+        existing = self.sequence_preview_context
+        if existing is not None:
+            try:
+                if existing["window"].winfo_exists():
+                    if (
+                        existing["title"] == title
+                        and existing["candidate_ids"] == candidate_ids
+                    ):
+                        existing["window"].lift()
+                        return
+                    self._close_sequence_preview(existing["window"])
+            except tk.TclError:
+                pass
+
+        collection_window = tk.Toplevel(self.root)
+        collection_window.title(title)
+        collection_window.geometry("900x680")
+        collection_window.minsize(700, 500)
+        collection_window.transient(self.root)
+        ttk.Label(
+            collection_window,
+            text=description,
+            wraplength=860,
+            padding=10,
+        ).pack(fill="x")
+        collection_frame = ttk.Frame(collection_window)
+        collection_frame.pack(
+            fill="both", expand=True, padx=10, pady=(0, 8)
+        )
+        collection_frame.rowconfigure(0, weight=1)
+        collection_frame.columnconfigure(0, weight=1)
+        collection_table = ttk.Treeview(
+            collection_frame,
+            columns=("number", "sequence"),
+            show="headings",
+            height=14,
+        )
+        collection_table.heading("number", text="#")
+        collection_table.heading("sequence", text="Good sequence")
+        collection_table.column("number", width=48, stretch=False)
+        collection_table.column("sequence", width=630)
+        collection_table.grid(row=0, column=0, sticky="nsew")
+        collection_scroll = ttk.Scrollbar(
+            collection_frame, orient="vertical",
+            command=collection_table.yview,
+        )
+        collection_scroll.grid(row=0, column=1, sticky="ns")
+        collection_table.configure(yscrollcommand=collection_scroll.set)
+        collection_horizontal_scroll = ttk.Scrollbar(
+            collection_frame, orient="horizontal",
+            command=collection_table.xview,
+        )
+        collection_horizontal_scroll.grid(row=1, column=0, sticky="ew")
+        collection_table.configure(
+            xscrollcommand=collection_horizontal_scroll.set
+        )
+        for index, item in enumerate(items, start=1):
+            collection_table.insert(
+                "",
+                "end",
+                iid=item["candidate_id"],
+                values=(index, item["label"]),
+            )
+        player = ttk.LabelFrame(
+            collection_window, text="Sequence playback", padding=8
+        )
+        player.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        status_var = tk.StringVar(
+            value="Select a sequence, then choose Play."
+        )
+        ttk.Label(
+            player, textvariable=status_var, wraplength=850
+        ).pack(fill="x", pady=(0, 6))
+        surface = tk.Frame(player, background="black", height=260)
+        surface.pack(fill="both", expand=True, pady=(0, 7))
+        surface.pack_propagate(False)
+        controls = ttk.Frame(player)
+        controls.pack(fill="x")
+        play_button = ttk.Button(
+            controls,
+            text=(
+                "Play final sequence"
+                if len(items) == 1
+                else "Play selected sequence"
+            ),
+            command=lambda: self._play_selected_sequence(collection_table),
+            state="normal" if len(items) == 1 else "disabled",
+        )
+        play_button.pack(side="left")
+        ttk.Button(
+            controls,
+            text="Pause / resume",
+            command=lambda: self._pause_playback(),
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            controls,
+            text="Stop",
+            command=lambda: self._stop_playback(status_var),
+        ).pack(side="left", padx=(6, 0))
+
+        self.sequence_preview_context = {
+            "window": collection_window,
+            "title": title,
+            "table": collection_table,
+            "surface": surface,
+            "status_var": status_var,
+            "play_button": play_button,
+            "candidate_ids": candidate_ids,
+            "items": {
+                item["candidate_id"]: item for item in items
+            },
+        }
+        collection_table.bind(
+            "<<TreeviewSelect>>",
+            lambda _event: self._sequence_preview_selection_changed(),
+        )
+        if len(items) == 1:
+            collection_table.selection_set(items[0]["candidate_id"])
+            self._sequence_preview_selection_changed()
+        collection_window.protocol(
+            "WM_DELETE_WINDOW",
+            lambda: self._close_sequence_preview(collection_window),
+        )
+
+    def _sequence_preview_selection_changed(self):
+        context = self.sequence_preview_context
+        if context is None:
+            return
+        selection = context["table"].selection()
+        can_play = bool(selection and not self.busy)
+        context["play_button"].configure(
+            state="normal" if can_play else "disabled"
+        )
+        if selection:
+            context["status_var"].set("Ready to render the selected sequence.")
+            if can_play:
+                self._play_selected_sequence(context["table"])
+
+    def _play_selected_sequence(self, table):
+        context = self.sequence_preview_context
+        if context is None or self.busy:
+            return
+        selection = table.selection()
+        if not selection:
+            messagebox.showinfo(
+                "Select a sequence",
+                "Choose a sequence from the collection first.",
+                parent=context["window"],
+            )
+            return
+        candidate_id = selection[0]
+        candidate = self.candidates.get(candidate_id)
+        if candidate is None:
+            messagebox.showerror(
+                "Sequence unavailable",
+                "The selected sequence is missing from the review catalog.",
+                parent=context["window"],
+            )
+            return
+        context["status_var"].set(
+            "Rendering the selected sequence preview..."
+        )
+        self._start_worker(
+            self._render_sequence_preview,
+            candidate_id,
+            candidate["ordered_clip_ids"],
+            self.plan_id,
+            self.media_type_var.get(),
+        )
+        if self.busy:
+            context["table"].state(["disabled"])
+            context["play_button"].configure(state="disabled")
+
+    def _render_sequence_preview(
+        self, candidate_id, ordered_clip_ids, plan_id, media_type
+    ):
+        try:
+            self._emit({
+                "kind": "stage",
+                "text": "Rendering sequence playback preview",
+            })
+            renderer = self._renderer(plan_id, media_type)
+            path = renderer.render_candidate(
+                candidate_id, ordered_clip_ids
+            )
+            self._emit({
+                "kind": "sequence_preview_ready",
+                "path": path,
+                "candidate_id": candidate_id,
+            })
+        except (
+            GuiRunError, OSError, RuntimeError, ValueError, KeyError,
+            sqlite3.Error, subprocess.SubprocessError,
+        ) as error:
+            self._emit({"kind": "error", "text": str(error)})
+
+    def _exit_without_collection(self, dialog):
+        dialog.destroy()
+        self._destroy_window()
+
+    def _candidate_selected(self, _event=None):
         if not self.plan_id or self.busy:
             return
         selection = self.table.selection()
         if not selection:
-            self.render_button.configure(state="disabled")
             return
-        comparison = self.rows.get(selection[0])
-        if comparison is None:
+        candidate_id = selection[0]
+        if candidate_id not in self.rows:
             return
-        comparison_id = comparison["comparison_id"]
         if (
-            self.active_comparison_id is not None
-            and self.active_comparison_id != comparison_id
+            self.active_candidate_id is not None
+            and self.active_candidate_id != candidate_id
             and self.active_rendered is not None
         ):
-            self._dismiss_preview()
-        if comparison["outcome"] is not None:
-            self.status_var.set(
-                "That comparison already has a saved result; select a pending row."
-            )
-            return
+            self._clear_candidate_preview()
         if (
-            self.active_comparison_id == comparison_id
+            self.active_candidate_id == candidate_id
             and self.active_rendered is not None
         ):
             return
-        if self.active_rendered is not None:
-            self._dismiss_preview()
-        self._render_selected()
+        self._render_selected_candidate()
 
-    def _populate_comparison_page(self):
-        page_rows, page_count, start, end = _comparison_page(
-            self.comparison_rows, self.comparison_page_index
+    def _populate_candidate_page(self):
+        page_rows, page_count, start, end = _candidate_page(
+            self.candidate_rows, self.candidate_page_index
         )
         for item in self.table.get_children():
             self.table.delete(item)
         for row in page_rows:
-            result_label = {
-                "a": "A good / B bad",
-                "b": "B good / A bad",
-                "tie": "Tie",
-                None: "Pending",
-            }[row["outcome"]]
+            result_label = "Good" if row["outcome"] == "good" \
+                else "Unmarked (excluded)"
             self.table.insert(
                 "",
                 "end",
-                iid=row["comparison_id"],
+                iid=row["candidate_id"],
                 values=(
                     row["number"],
-                    row["label_a"],
-                    row["label_b"],
+                    row["label"],
                     result_label,
                 ),
             )
-        total = len(self.comparison_rows)
+        total = len(self.candidate_rows)
         if total:
             self.page_label.configure(
-                text="Page {} of {} — comparisons {}–{} of {}".format(
-                    self.comparison_page_index + 1,
+                text="Page {} of {} — sequences {}–{} of {}".format(
+                    self.candidate_page_index + 1,
                     page_count,
                     start + 1,
                     end,
@@ -1103,68 +1869,79 @@ class MediaPlanGUI:
                 )
             )
         else:
-            self.page_label.configure(text="No comparisons")
+            self.page_label.configure(text="No sequences")
         self.previous_page_button.configure(
-            state="normal" if self.comparison_page_index > 0 else "disabled"
+            state="normal" if self.candidate_page_index > 0 else "disabled"
         )
         self.next_page_button.configure(
             state=(
                 "normal"
-                if self.comparison_page_index + 1 < page_count
+                if self.candidate_page_index + 1 < page_count
                 else "disabled"
             )
         )
+        self._update_refinement_controls()
 
-    def _change_comparison_page(self, offset):
+    def _change_candidate_page(self, offset):
         if self.busy:
             return
         if self.active_rendered is not None:
-            messagebox.showinfo(
-                "Finish the active comparison",
-                "Record its result or dismiss the preview before changing pages.",
-            )
-            return
-        next_page = self.comparison_page_index + offset
+            self._clear_candidate_preview()
+        next_page = self.candidate_page_index + offset
         try:
-            _comparison_page(self.comparison_rows, next_page)
+            _candidate_page(self.candidate_rows, next_page)
         except ValueError:
             return
-        self.comparison_page_index = next_page
-        self._populate_comparison_page()
+        self.candidate_page_index = next_page
+        self._populate_candidate_page()
 
-    def _play(self, side):
+    def _play_current(self):
         if self.active_rendered is None:
             return
-        path = self.active_rendered["path_" + side]
+        self._play_path(
+            self.active_rendered,
+            self.player_surface,
+            self.player_status_var,
+            "Cannot play sequence",
+        )
+
+    def _play_path(self, path, surface, status_var, error_title):
         vlc_exception = RuntimeError
         try:
-            player = self._ensure_vlc_player()
+            player = self._ensure_vlc_player(surface)
             if self.vlc_module is not None:
                 vlc_exception = self.vlc_module.VLCException
             media = self.vlc_instance.media_new(str(path))
             player.set_media(media)
             player.audio_set_mute(False)
             if player.play() == -1:
-                raise GuiRunError("VLC could not start this preview.")
-            self.player_status_var.set(
-                "Playing {} in the embedded player.".format(side.upper())
-            )
+                raise GuiRunError("VLC could not start this sequence preview.")
+            status_var.set("Playing the embedded sequence preview.")
         except (GuiRunError, OSError, RuntimeError) as error:
-            self.player_status_var.set("Playback failed: {}".format(error))
-            messagebox.showerror("Cannot play comparison", str(error))
+            status_var.set("Playback failed: {}".format(error))
+            messagebox.showerror(error_title, str(error))
         except self._vlc_exception_types() as error:
-            self._show_playback_error(error)
+            self._show_playback_error(error, status_var, error_title)
 
-    def _show_playback_error(self, error):
-        self.player_status_var.set("Playback failed: {}".format(error))
-        messagebox.showerror("Cannot play comparison", str(error))
+    def _show_playback_error(
+        self, error, status_var=None, error_title="Cannot play sequence"
+    ):
+        status_var = status_var or self.player_status_var
+        status_var.set("Playback failed: {}".format(error))
+        messagebox.showerror(error_title, str(error))
 
     def _vlc_exception_types(self):
         if self.vlc_module is None:
             return ()
         return (self.vlc_module.VLCException,)
 
-    def _ensure_vlc_player(self):
+    def _ensure_vlc_player(self, surface=None):
+        surface = surface or getattr(self, "player_surface", None)
+        if (
+            self.vlc_player is not None
+            and getattr(self, "vlc_surface", None) is not surface
+        ):
+            self._release_vlc_player()
         if self.vlc_player is not None:
             return self.vlc_player
         try:
@@ -1191,13 +1968,14 @@ class MediaPlanGUI:
                     "VLC could not be initialized. Install VLC Media Player."
                 )
             self.vlc_player = self.vlc_instance.media_player_new()
-            window_id = self.player_surface.winfo_id()
+            window_id = surface.winfo_id()
             if sys.platform == "win32":
                 self.vlc_player.set_hwnd(window_id)
             elif sys.platform == "darwin":
                 self.vlc_player.set_nsobject(window_id)
             else:
                 self.vlc_player.set_xwindow(window_id)
+            self.vlc_surface = surface
         except (
             OSError, RuntimeError, vlc_module.VLCException,
         ) as error:
@@ -1211,68 +1989,65 @@ class MediaPlanGUI:
         if self.vlc_player is not None:
             self.vlc_player.pause()
 
-    def _stop_playback(self):
+    def _stop_playback(self, status_var=None):
         if self.vlc_player is not None:
             self.vlc_player.stop()
-            self.player_status_var.set("Playback stopped.")
+            status_var = status_var or self.player_status_var
+            status_var.set("Playback stopped.")
 
-    def _record_outcome(self, outcome):
-        if self.active_comparison_id is None:
-            return
-        try:
-            Catalog(self.database).record_comparison(
-                self.active_comparison_id, outcome
-            )
-            row = self.rows[self.active_comparison_id]
-            row["outcome"] = outcome
-            label = {
-                "a": "A good / B bad",
-                "b": "B good / A bad",
-                "tie": "Tie",
-            }[outcome]
-            values = list(self.table.item(
-                self.active_comparison_id, "values"
-            ))
-            values[3] = label
-            self.table.item(self.active_comparison_id, values=values)
-            self.status_var.set(
-                "Preference saved to the local catalog; no ranking was run."
-            )
-            self._dismiss_preview()
-        except (KeyError, ValueError, sqlite3.Error) as error:
-            messagebox.showerror("Could not save result", str(error))
-
-    def _dismiss_preview(self):
-        self._stop_playback()
+    def _release_vlc_player(self):
         if self.vlc_player is not None:
+            self.vlc_player.stop()
             self.vlc_player.release()
             self.vlc_player = None
-        if self.active_rendered is not None:
-            try:
-                self.active_renderer.discard_comparison(self.active_rendered)
-            except OSError as error:
-                messagebox.showerror(
-                    "Could not remove comparison preview", str(error)
-                )
-                return
-        self.active_comparison_id = None
+        self.vlc_surface = None
+
+    def _close_sequence_preview(self, window):
+        context = self.sequence_preview_context
+        if context is not None and context["window"] is window:
+            if self.vlc_surface is context["surface"]:
+                self._release_vlc_player()
+            self.sequence_preview_context = None
+        window.destroy()
+
+    def _record_candidate_good(self):
+        if self.active_candidate_id is None:
+            return
+        try:
+            Catalog(self.database).record_candidate_good(
+                self.active_candidate_id
+            )
+            row = self.rows[self.active_candidate_id]
+            row["outcome"] = "good"
+            values = list(self.table.item(
+                self.active_candidate_id, "values"
+            ))
+            values[2] = "Good"
+            self.table.item(self.active_candidate_id, values=values)
+            self.good_button.configure(state="disabled")
+            self.status_var.set(
+                "Marked good. Unmarked sequences are excluded from refinement."
+            )
+            self._update_refinement_controls()
+        except (KeyError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not mark sequence good", str(error))
+
+    def _clear_candidate_preview(self):
+        self._release_vlc_player()
+        self.active_candidate_id = None
         self.active_rendered = None
-        self.active_renderer = None
         for button in (
-            self.play_a_button, self.play_b_button, self.good_a_button,
-            self.good_b_button, self.tie_button, self.dismiss_button,
+            self.play_current_button, self.good_button,
             self.pause_button, self.stop_button,
         ):
             button.configure(state="disabled")
         self.player_status_var.set(
-            "Select a comparison row to render and preview it."
+            "Select a sequence row to render and preview it."
         )
+        self._update_refinement_controls()
 
     def _destroy_window(self):
-        self._stop_playback()
-        if self.vlc_player is not None:
-            self.vlc_player.release()
-            self.vlc_player = None
+        self._release_vlc_player()
         if self.vlc_instance is not None:
             self.vlc_instance.release()
             self.vlc_instance = None
