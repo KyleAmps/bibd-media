@@ -4,7 +4,6 @@ import random
 import shutil
 import uuid
 from collections import Counter
-from itertools import combinations
 from pathlib import Path
 
 
@@ -13,7 +12,7 @@ class ComparisonError(ValueError):
 
 
 def schedule_pairs(candidate_ids, review_budget, seed=0):
-    """Create a balanced, deterministic schedule with randomized A/B labels."""
+    """Create balanced round-robin pairs without materializing all N² pairs."""
     candidate_ids = list(candidate_ids)
     if len(candidate_ids) < 2:
         raise ComparisonError("at least two candidates are required")
@@ -22,32 +21,28 @@ def schedule_pairs(candidate_ids, review_budget, seed=0):
     if not isinstance(review_budget, int) or review_budget < 1:
         raise ComparisonError("review_budget must be a positive integer")
     randomizer = random.Random(seed)
-    pairs = list(combinations(candidate_ids, 2))
-    pair_counts = {pair: 0 for pair in pairs}
-    candidate_counts = {candidate_id: 0 for candidate_id in candidate_ids}
     scheduled = []
-    for _ in range(review_budget):
-        least_pair_exposure = min(pair_counts.values())
-        available = [
-            pair for pair in pairs
-            if pair_counts[pair] == least_pair_exposure
-        ]
-        least_judge_load = min(
-            candidate_counts[first] + candidate_counts[second]
-            for first, second in available
-        )
-        available = [
-            pair for pair in available
-            if candidate_counts[pair[0]] + candidate_counts[pair[1]]
-            == least_judge_load
-        ]
-        first, second = randomizer.choice(available)
-        pair_counts[(first, second)] += 1
-        candidate_counts[first] += 1
-        candidate_counts[second] += 1
-        if randomizer.random() < 0.5:
-            first, second = second, first
-        scheduled.append((first, second))
+    while len(scheduled) < review_budget:
+        players = list(candidate_ids)
+        randomizer.shuffle(players)
+        if len(players) % 2:
+            players.append(None)
+        round_count = len(players) - 1
+        for _ in range(round_count):
+            round_pairs = []
+            for index in range(len(players) // 2):
+                first = players[index]
+                second = players[-index - 1]
+                if first is not None and second is not None:
+                    round_pairs.append((first, second))
+            randomizer.shuffle(round_pairs)
+            for first, second in round_pairs:
+                if len(scheduled) == review_budget:
+                    return scheduled
+                if randomizer.random() < 0.5:
+                    first, second = second, first
+                scheduled.append((first, second))
+            players = [players[0], players[-1], *players[1:-1]]
     return scheduled
 
 

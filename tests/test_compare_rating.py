@@ -1,3 +1,5 @@
+from collections import Counter
+
 import pytest
 
 from bibd_media.compare import (
@@ -28,6 +30,21 @@ def test_pair_scheduler_is_deterministic_balanced_and_blinded():
 def test_pair_scheduler_requires_two_distinct_candidates():
     with pytest.raises(ComparisonError, match="at least two"):
         schedule_pairs(["only"], 3)
+
+
+def test_pair_scheduler_scales_without_repeating_pairs_or_unbalancing_load():
+    candidate_ids = [str(index) for index in range(40)]
+    scheduled = schedule_pairs(candidate_ids, 120, seed=7)
+    unordered_pairs = {
+        tuple(sorted(pair)) for pair in scheduled
+    }
+    appearances = Counter(
+        candidate_id for pair in scheduled for candidate_id in pair
+    )
+
+    assert len(scheduled) == 120
+    assert len(unordered_pairs) == 120
+    assert set(appearances.values()) == {6}
 
 
 def test_session_refuses_review_budget_below_three_per_candidate():

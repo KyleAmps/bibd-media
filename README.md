@@ -12,7 +12,8 @@ BIBD before encoding media, then renders only a selected comparison. It stores
 review outcomes in SQLite but does not calculate rankings automatically.
 Focused tests for planning, persistence, BPM fallback, and lazy pair rendering
 pass; real FFmpeg rendering and GUI playback still require validation on a
-machine with FFmpeg/ffprobe on PATH. Install both tools for media operations.
+machine with FFmpeg/ffprobe and VLC Media Player installed. Install FFmpeg
+for media operations and VLC for embedded A/V playback.
 
 ## Factor the factorial
 
@@ -69,29 +70,31 @@ bounded stdout chunks; whole media is never loaded into NumPy. Raw source
 files are registered read-only and are never modified. The application uses
 no cloud services, telemetry, or external APIs.
 
-The current review scheduler stores all \(N(N-1)/2\) potential candidate pairs
-(\(N=b|G|\)). At the audio scale point \(N=186, R=558\), that is 17,205 pairs;
-a local measurement showed 1.93 MB peak traced Python allocations and 2.92 s
-with tracing enabled. Benchmark larger custom designs before raising their
-review budget.
+The review scheduler uses seeded round-robin rounds and stores only the
+requested schedule, not all \(N(N-1)/2\) possible candidate pairs. It runs in
+\(O(R+N)\) time and memory for \(N=b|G|\) candidates and review budget \(R\).
+The planning report records measured directed-order coverage separately from
+the randomized comparison schedule.
 
 Video clips are normalized to the configured frame size and frame rate with
 H.264 and AAC stereo; silent audio is added to silent video sources so the
 concat demuxer receives consistent streams. Audio clips are mono 16 kHz AAC.
 This keeps concatenation reproducible across mixed source formats.
 
-The target is Windows/Python 3.11 on an resource-constrained machine. Proxies are
+Designed for local Windows/Python 3.11 use, including resource-constrained
+machines. Available memory and disk are checked before rendering. Proxies are
 low-resolution; media files and generated SQLite databases are excluded from
 version control.
 
 ## Install
 
 Install a full FFmpeg build with `ffmpeg` and `ffprobe` on PATH (including
-libx264 and AAC). On Windows, the verified WinGet package can be installed from
-PowerShell with:
+libx264 and AAC), plus VLC Media Player for embedded A/V playback. On Windows,
+install them from PowerShell with:
 
 ```powershell
 winget install --id Gyan.FFmpeg.Shared --exact
+winget install --id VideoLAN.VLC --exact
 ```
 
 After installation, restart VS Code and check `ffmpeg -version` and
@@ -115,33 +118,64 @@ After installation, launch the offline Tkinter interface from PowerShell:
 .\.venv\Scripts\bibd-media-gui.exe
 ```
 
-Enter or browse to a directory of project media, choose audio/video, and select
-**Analyze and detect BPM**. If BPM was left blank, the program tries up to the
-first three eligible files with audio streams. It shows the source, estimate,
-periodicity score, and alternative peaks; detection is only a suggestion and
-must be confirmed or edited. If no reliable estimate is found, enter BPM
-manually. Then choose subdivisions per beat, grid units per segment, a
-projective-plane order, and cyclic or dihedral ordering, and select **Confirm
-BPM and build preview**.
+The Desktop shortcut **bibd-media Startup** runs
+[`scripts/start_bibd_media.ps1`](./scripts/start_bibd_media.ps1), which changes
+to the project folder, checks that the project venv/GUI launcher exists, warns
+if FFmpeg tools are missing from PATH, and launches the GUI. Edit that script
+to update the startup commands; the shortcut itself does not need to change.
+It does not install or probe VLC at startup. The Python VLC binding and native
+VLC runtime are loaded only when a comparison is played, keeping startup fast
+and avoiding repeated installation checks.
 
-The preview reports the segment length, available and selected virtual
-segments, BIBD parameters, candidate/comparison counts, ordering mode, and
-measured directed-pair coverage. The proposed comparisons table describes
-virtual source windows; it does not encode every segment or candidate. Select
-a row and choose **Generate selected comparison** to render just those two
-sequences. Use **Play A** / **Play B**, then save **A good / B bad**, **B good /
-A bad**, or **Tie**. Each result is written to the local SQLite catalog
-immediately. **Dismiss preview** removes the temporary anonymous A/B copies.
+The GUI has two tabs. On **1. Plan**, enter or browse to a directory of
+project media, choose audio/video, and select **Analyze and detect BPM**. If
+BPM was left blank, the program tries up to the first three eligible files
+with audio streams. It shows the source, estimate, periodicity score, and
+alternative peaks; detection is only a suggestion and must be confirmed or
+edited. If no reliable estimate is found, enter BPM manually; supplying BPM
+skips detection. The BPM scan window can be set to 8, 12, or 15 seconds
+(12 seconds by default). Then choose subdivisions per beat, grid units per
+segment, a projective-plane order, and cyclic or dihedral ordering, and select
+**Confirm BPM and build preview**.
+
+The resizable, scrollable design preview separates the plan overview, BIBD
+parameters, ordering/coverage caveats, and source inventory. Once the design
+is built, the GUI opens **2. Review**. The comparison table has its own
+scrollbars and is resizable alongside the player; a page contains up to 100
+proposed comparisons. The design schedule stores all comparison rows—the
+visible row count depends on the review pane size and its vertical scrollbar.
+
+Selecting a pending row renders only its two sequences, then automatically
+plays A in the embedded VLC panel. Use **Play A** / **Play B**, pause/resume,
+and stop controls to review the pair without opening another application.
+Record **A good / B bad**, **B good / A bad**, or **Tie**; each result is
+written to the local SQLite catalog immediately. Selecting another pending
+row replaces and discards the temporary preview for the previous one.
+**Discard preview** removes the temporary anonymous A/B copies.
+During rendering, the status line and progress bar show the current segment or
+assembly stage, percentage, output-media seconds processed versus estimated
+total work, and elapsed wall time. The percentage is based on encoded media
+duration, not a wall-clock ETA; codec and source complexity mean equal
+media-seconds can take different amounts of time. Cache hits are identified
+separately, and the diagnostic distinguishes segment encoding from candidate
+assembly.
 The GUI never runs Bradley-Terry, Elo, or any other ranking.
 
 The BPM estimate uses the first reliable audio-bearing source among at most
 three files, analyzes a bounded onset envelope, and falls back to manual entry
-when the periodicity score is weak. Tempo estimates can be half/double and
-must be confirmed. One project BPM is assumed for all selected sources.
+when the periodicity score is weak. Analysis decodes at most the selected
+8/12/15 seconds of 8 kHz mono PCM per attempted source. Tempo estimates can be
+half/double and must be confirmed. One project BPM is assumed for all selected
+sources.
 Available segments are calculated from each file's duration and beat-grid
 length; only the `v` virtual treatments needed by the selected plane are saved.
-The source media remain read-only. FFmpeg and ffprobe must be installed and
-available on PATH. The GUI is local and does not upload media.
+Source probing uses a bounded two-worker pool; media encoding remains
+single-worker. Video clips use x264's `ultrafast` preset for shorter render
+waits, which can increase output size. The source media remain read-only.
+FFmpeg and ffprobe must be installed and available on PATH. The Python
+`python-vlc` binding is installed with the project; VLC Media Player itself
+must also be installed for embedded audio/video playback. The GUI is local and
+does not upload media.
 
 ## Typical workflow
 

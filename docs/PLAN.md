@@ -9,8 +9,9 @@ resume, Bradley-Terry bootstrap intervals, Elo, CLI, and synthetic media tests.
 The GUI is being changed to a planning-first workflow: confirm a project BPM,
 calculate virtual beat-grid segments, preview the BIBD/comparison schedule,
 and render only a user-selected comparison. Comparison outcomes are persisted
-but are not ranked by this workflow. This branch's focused tests and end-to-end
-validation are pending.
+but are not ranked by this workflow. The full suite reports 69 passed and 3
+FFmpeg-dependent skips. A metadata-only PG(2,5) dihedral plan completes in
+0.092 seconds; real FFmpeg rendering and GUI playback remain unverified here.
 
 ## Milestones
 
@@ -29,4 +30,7 @@ validation are pending.
 6. **Later analysis** — use persisted outcomes for Bradley-Terry/Elo only
    when a later explicit workflow is requested.
 
-Repository validation uses synthetic media fixtures. User-provided source files and source-specific benchmark details are kept outside the public repository.
+Repository validation uses synthetic media fixtures. User-provided source
+files and source-specific benchmark details are kept outside the public
+repository. Audio uses a 640 MB free-RAM guard; video retains the 1500 MB
+guard. Human judging and real video inputs remain unvalidated.

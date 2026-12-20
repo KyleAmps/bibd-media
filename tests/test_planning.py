@@ -74,32 +74,42 @@ def test_beat_grid_design_persists_virtual_treatments_and_review_rows(
 
     rendered_segment_ids = []
 
-    def fake_create_clip(source, destination, *_args, **_kwargs):
+    def fake_create_clip(
+        source, destination, _start, duration, _media_type, **kwargs
+    ):
         rendered_segment_ids.append(destination.stem)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(b"segment proxy")
+        if kwargs.get("progress_callback"):
+            kwargs["progress_callback"](duration)
         return destination
 
     class FakeCandidateRenderer:
         def __init__(self, output_dir, *_args, **_kwargs):
             self.output_dir = output_dir
 
-        def render(self, candidate_id, _clip_paths):
+        def render(
+            self, candidate_id, _clip_paths, progress_callback=None
+        ):
             self.output_dir.mkdir(parents=True, exist_ok=True)
             path = self.output_dir / (candidate_id + ".m4a")
             path.write_bytes(b"candidate proxy")
+            if progress_callback:
+                progress_callback(0.25)
             return path
 
     monkeypatch.setattr(virtual_render, "create_clip", fake_create_clip)
     monkeypatch.setattr(
         virtual_render, "LazyProxyRenderer", FakeCandidateRenderer
     )
+    render_progress = []
     renderer = VirtualSegmentRenderer(
         database,
         tmp_path / "proxies",
         "audio",
         minimum_free_ram_mb=0,
         minimum_free_disk_gb=0,
+        progress_callback=render_progress.append,
     )
     selected_comparison = comparisons[0]
     candidate_a = next(
@@ -121,6 +131,37 @@ def test_beat_grid_design_persists_virtual_treatments_and_review_rows(
     assert 0 < len(rendered_segment_ids) < len(segments)
     assert comparison_preview["path_a"].is_file()
     assert comparison_preview["path_b"].is_file()
+    assert any(
+        isinstance(item, str) and "Encoding segment" in item
+        for item in render_progress
+    )
+    assert any(
+        isinstance(item, str) and "Assembling sequence proxy" in item
+        for item in render_progress
+    )
+    numeric_progress = [
+        item for item in render_progress if isinstance(item, dict)
+    ]
+    assert numeric_progress
+    assert numeric_progress[-1]["completed"] == numeric_progress[-1]["total"]
+    assert all(
+        earlier["completed"] <= later["completed"]
+        for earlier, later in zip(numeric_progress, numeric_progress[1:])
+    )
+    rendered_count = len(rendered_segment_ids)
+    render_progress.clear()
+    renderer.render_comparison(
+        selected_comparison["comparison_id"],
+        candidate_a["candidate_id"],
+        candidate_a["ordered_clip_ids"],
+        candidate_b["candidate_id"],
+        candidate_b["ordered_clip_ids"],
+    )
+    assert len(rendered_segment_ids) == rendered_count
+    assert any(
+        isinstance(item, dict) and item["total"] == 0
+        for item in render_progress
+    )
     database.record_comparison(
         selected_comparison["comparison_id"], "a"
     )

@@ -1,4 +1,5 @@
 import json
+import threading
 from pathlib import Path
 
 from bibd_media.cli import _select_default_treatments, main
@@ -207,6 +208,58 @@ def test_ingest_recursively_accepts_more_than_seven_files(
     assert len(result["skipped"]) == 1
     assert len(Catalog(database).list_media_files("audio")) == 10
     assert {Path(item["path"]) for item in result["ingested"]} == set(paths)
+    assert [Path(item["path"]) for item in result["ingested"]] == sorted(
+        paths, key=lambda path: str(path).casefold()
+    )
+
+
+def test_ingest_probe_pool_runs_two_probes_and_preserves_input_order(
+    monkeypatch,
+):
+    rendezvous = threading.Barrier(2)
+    lock = threading.Lock()
+    active = 0
+    maximum_active = 0
+
+    def fake_probe(path):
+        nonlocal active, maximum_active
+        with lock:
+            active += 1
+            maximum_active = max(maximum_active, active)
+        try:
+            if path.name in ("0.wav", "1.wav"):
+                rendezvous.wait(timeout=2)
+            if path.name == "0.wav":
+                threading.Event().wait(0.05)
+            else:
+                threading.Event().wait(0.005)
+            return path.name
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(cli_module, "probe_media", fake_probe)
+    paths = [
+        (Path("0.wav"), True),
+        (Path("1.wav"), True),
+        (Path("2.wav"), True),
+        (Path("3.wav"), True),
+    ]
+
+    completion_order = []
+    results = {}
+    for index, item, future in cli_module._iter_ingest_probes(paths):
+        completion_order.append(index)
+        results[index] = (item[0].name, future.result())
+
+    assert [results[index] for index in sorted(results)] == [
+        ("0.wav", "0.wav"),
+        ("1.wav", "1.wav"),
+        ("2.wav", "2.wav"),
+        ("3.wav", "3.wav"),
+    ]
+    assert maximum_active == 2
+    assert completion_order != sorted(completion_order)
 
 
 def test_default_treatments_prefer_distinct_sources():

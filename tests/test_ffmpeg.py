@@ -1,3 +1,4 @@
+import io
 import shutil
 import subprocess
 from pathlib import Path
@@ -24,6 +25,81 @@ requires_ffmpeg = pytest.mark.skipif(
     not (HAS_FFMPEG and HAS_FFPROBE),
     reason="synthetic media tests require ffmpeg and ffprobe on PATH",
 )
+
+
+def test_clip_seeks_as_an_input_option(monkeypatch, tmp_path):
+    source = tmp_path / "source.wav"
+    source.write_bytes(b"synthetic source")
+    captured = {}
+
+    def fake_run(arguments, executable, timeout=None):
+        captured["arguments"] = arguments
+        captured["executable"] = executable
+        Path(arguments[-1]).write_bytes(b"encoded clip")
+        return b""
+
+    monkeypatch.setattr(ffmpeg_module, "_run", fake_run)
+
+    output = create_clip(
+        source, tmp_path / "clip.m4a", 120, 2, "audio"
+    )
+    arguments = captured["arguments"]
+
+    assert captured["executable"] == "ffmpeg"
+    assert arguments.index("-ss") < arguments.index("-i")
+    assert arguments.index("-i") < arguments.index("-t")
+    assert output.is_file()
+
+
+def test_video_clip_uses_ultrafast_x264_preset(monkeypatch, tmp_path):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"synthetic source")
+    captured = {}
+
+    def fake_run(arguments, executable, timeout=None):
+        captured["arguments"] = arguments
+        Path(arguments[-1]).write_bytes(b"encoded clip")
+        return b""
+
+    monkeypatch.setattr(ffmpeg_module, "_run", fake_run)
+
+    create_clip(
+        source, tmp_path / "clip.mp4", 0, 2, "video", video_has_audio=True
+    )
+
+    arguments = captured["arguments"]
+    preset_index = arguments.index("-preset")
+    assert arguments[preset_index + 1] == "ultrafast"
+
+
+def test_ffmpeg_run_reports_output_time_progress(monkeypatch):
+    class FakeProcess:
+        def __init__(self):
+            self.stdout = io.BytesIO(
+                b"out_time=00:00:00.500000\nprogress=continue\n"
+                b"out_time=00:00:01.250000\nprogress=end\n"
+            )
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(ffmpeg_module, "_binary", lambda _name: "ffmpeg")
+    monkeypatch.setattr(
+        ffmpeg_module.subprocess, "Popen",
+        lambda *_args, **_kwargs: FakeProcess(),
+    )
+    progress = []
+
+    ffmpeg_module._run(
+        ["-progress", "pipe:1"],
+        "ffmpeg",
+        progress_callback=progress.append,
+    )
+
+    assert progress == [0.5, 1.25]
 
 
 def test_missing_ffmpeg_tools_are_reported_before_media_scan(monkeypatch):

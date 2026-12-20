@@ -150,7 +150,8 @@ operating points before increasing their review budget.
 
 ## 9. Machine constraints (treat as hard)
 
-- Target platform: Windows; detect available memory and disk at runtime. No GPU acceleration is required.
+- Target platform: Windows; detect available memory and disk at runtime. No GPU
+  acceleration is required.
 - Python 3.11 in a project venv.
 - FFmpeg + ffprobe on PATH (full build with libx264, AAC).
 - SQLite for metadata; JSON/YAML for manifests and config.
@@ -166,7 +167,8 @@ operating points before increasing their review budget.
 3. Measure ordered-pair coverage; never assume it.
 4. Lazy render; delete after judging unless `--keep`.
 5. Streaming always; no full-file decode into memory.
-6. If a requirement cannot be met under current resource guardrails, propose the smallest change that makes it admissible.
+6. If a requirement cannot be met under the current resource guardrails, say
+   so and propose the smallest change that makes it admissible.
 7. Peak RAM is set by the active media operation, not total candidate count:
    process one candidate at a time and stream frames/samples. Candidate count
    primarily scales total render time and proxy disk use. Measure process
@@ -229,7 +231,7 @@ math, memory strategy, and ordering caveat.
 - FFmpeg seeking / frame-accuracy and stream-copy keyframe limits.
 - FFmpeg concat demuxer same-stream requirement; scaling/proxy docs.
 - VS Code custom agents and prompt-file deprecation notes.
-- Target Windows resource constraints.
+- Target Windows-machine resource constraints.
 - Bradley-Terry/Elo with tie handling.
 - Shot-sequence ordering and factorial permutation growth.
 
@@ -242,7 +244,9 @@ automatic full-pilot sequence:
 
 1. Probe the user-selected media folder and identify one project BPM. If no BPM
    is supplied, attempt detection on at most the first three eligible
-   audio-bearing files. Treat detection as advisory, reject weak periodicity,
+   audio-bearing files. Make the 8/12/15-second detection window selectable
+   (12 seconds by default); manual BPM skips detection. Treat detection as
+   advisory, reject weak periodicity,
    show the source and alternatives, and require explicit user confirmation.
    If detection fails, require manual BPM entry.
 2. Derive a bounded beat grid from BPM, an allowed subdivision
@@ -259,6 +263,10 @@ automatic full-pilot sequence:
 5. Continue measuring and reporting ordered-pair coverage independently.
    One project BPM is assumed for all selected sources; note half/double-tempo
    ambiguity and request user confirmation.
+6. Probe with no more than two concurrent ffprobe workers, serialize catalog
+   writes and restore deterministic result order, use x264 `ultrafast` for
+   generated video clips, and paginate the comparison table at 100 rows per
+   page. Do not increase render workers or FFmpeg thread limits.
 
 This workflow change and its rationale must also be recorded in
 `docs/DECISIONS.md`. Update documentation and focused tests with behavior

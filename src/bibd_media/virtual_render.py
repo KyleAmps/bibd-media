@@ -23,6 +23,7 @@ class VirtualSegmentRenderer:
         threads=2,
         minimum_free_ram_mb=None,
         minimum_free_disk_gb=10,
+        progress_callback=None,
     ):
         self.catalog = catalog
         self.output_dir = Path(output_dir).expanduser().resolve()
@@ -39,6 +40,7 @@ class VirtualSegmentRenderer:
             else minimum_free_ram_mb_for_media_type(media_type)
         )
         self.minimum_free_disk_gb = minimum_free_disk_gb
+        self.progress_callback = progress_callback
         self.candidate_renderer = LazyProxyRenderer(
             self.candidate_dir,
             media_type,
@@ -51,9 +53,22 @@ class VirtualSegmentRenderer:
             minimum_free_disk_gb=minimum_free_disk_gb,
         )
 
-    def _render_segment(self, segment):
+    def _segment_path(self, segment_id):
         suffix = ".mp4" if self.media_type == "video" else ".m4a"
-        destination = self.segment_dir / (segment["segment_id"] + suffix)
+        return self.segment_dir / (segment_id + suffix)
+
+    def _candidate_path(self, candidate_id):
+        suffix = ".mp4" if self.media_type == "video" else ".m4a"
+        safe_id = "".join(
+            character
+            if character.isalnum() or character in "-_"
+            else "_"
+            for character in str(candidate_id)
+        )
+        return self.candidate_dir / (safe_id + suffix)
+
+    def _render_segment(self, segment, progress_callback=None):
+        destination = self._segment_path(segment["segment_id"])
         source = Path(segment["path"])
         stat = source.stat()
         if (
@@ -83,15 +98,125 @@ class VirtualSegmentRenderer:
             width=self.width,
             height=self.height,
             frame_rate=self.frame_rate,
+            progress_callback=progress_callback,
         )
+
+    def _start_progress(self, candidates):
+        segment_records = {}
+        candidate_durations = {}
+        for candidate_id, ordered_segment_ids in candidates:
+            segments = self.catalog.get_virtual_segments(
+                ordered_segment_ids
+            )
+            if any(
+                segment["media_type"] != self.media_type
+                for segment in segments
+            ):
+                raise ValueError("candidate segment media_type does not match")
+            for segment in segments:
+                segment_records.setdefault(segment["segment_id"], segment)
+            candidate_durations.setdefault(
+                candidate_id,
+                sum(segment["duration_seconds"] for segment in segments),
+            )
+
+        self._progress_total = sum(
+            segment["duration_seconds"]
+            for segment_id, segment in segment_records.items()
+            if not (
+                self._segment_path(segment_id).is_file()
+                and self._segment_path(segment_id).stat().st_size
+            )
+        )
+        for candidate_id, duration in candidate_durations.items():
+            path = self._candidate_path(candidate_id)
+            if not (path.is_file() and path.stat().st_size):
+                self._progress_total += duration
+        self._progress_completed = 0.0
+        self._report_progress("Preparing render", 0.0)
+
+    def _task_progress(self, stage, duration):
+        if self.progress_callback is None:
+            return None
+        last_seconds = 0.0
+
+        def report(seconds):
+            nonlocal last_seconds
+            last_seconds = max(last_seconds, min(duration, seconds))
+            self._report_progress(stage, last_seconds)
+
+        return report
+
+    def _complete_task(self, stage, duration):
+        self._progress_completed += duration
+        self._report_progress(stage, 0.0)
+
+    def _report_progress(self, stage, current_seconds):
+        if self.progress_callback is None:
+            return
+        total = self._progress_total
+        completed = min(total, self._progress_completed + current_seconds)
+        self.progress_callback({
+            "stage": stage,
+            "completed": completed,
+            "total": total,
+        })
 
     def render_candidate(self, candidate_id, ordered_segment_ids):
         segments = self.catalog.get_virtual_segments(ordered_segment_ids)
         if any(segment["media_type"] != self.media_type for segment in segments):
             raise ValueError("candidate segment media_type does not match")
-        clip_paths = [self._render_segment(segment) for segment in segments]
+        clip_paths = []
+        for index, segment in enumerate(segments, start=1):
+            cached_path = self._segment_path(segment["segment_id"])
+            if cached_path.is_file() and cached_path.stat().st_size:
+                self._report(
+                    "Using cached segment {}/{} ({})".format(
+                        index, len(segments), Path(segment["path"]).name
+                    )
+                )
+            else:
+                self._report(
+                    "Encoding segment {}/{} ({})".format(
+                        index, len(segments), Path(segment["path"]).name
+                    )
+                )
+                self._render_segment(
+                    segment,
+                    progress_callback=self._task_progress(
+                        "Encoding segment {}/{}".format(
+                            index, len(segments)
+                        ),
+                        segment["duration_seconds"],
+                    ),
+                )
+                self._complete_task(
+                    "Encoded segment {}/{}".format(index, len(segments)),
+                    segment["duration_seconds"],
+                )
+            clip_paths.append(cached_path)
         self.candidate_dir.mkdir(parents=True, exist_ok=True)
-        return self.candidate_renderer.render(candidate_id, clip_paths)
+        cached_candidate = self._candidate_path(candidate_id)
+        candidate_duration = sum(
+            segment["duration_seconds"] for segment in segments
+        )
+        cached = cached_candidate.is_file() and cached_candidate.stat().st_size
+        self._report(
+            "Using cached sequence proxy"
+            if cached
+            else "Assembling sequence proxy"
+        )
+        if cached:
+            return cached_candidate
+        result = self.candidate_renderer.render(
+            candidate_id,
+            clip_paths,
+            progress_callback=self._task_progress(
+                "Assembling sequence proxy", candidate_duration
+            ),
+        )
+        self._complete_task("Sequence proxy ready", candidate_duration)
+        return result
 
     def render_comparison(
         self,
@@ -101,6 +226,10 @@ class VirtualSegmentRenderer:
         candidate_b_id,
         segment_ids_b,
     ):
+        self._start_progress((
+            (candidate_a_id, segment_ids_a),
+            (candidate_b_id, segment_ids_b),
+        ))
         proxy_a = self.render_candidate(candidate_a_id, segment_ids_a)
         proxy_b = self.render_candidate(candidate_b_id, segment_ids_b)
         comparison_dir = self.output_dir / ("review-" + comparison_id)
@@ -114,6 +243,10 @@ class VirtualSegmentRenderer:
             "path_b": anonymous_b,
             "comparison_dir": comparison_dir,
         }
+
+    def _report(self, message):
+        if self.progress_callback is not None:
+            self.progress_callback(message)
 
     @staticmethod
     def discard_comparison(rendered):

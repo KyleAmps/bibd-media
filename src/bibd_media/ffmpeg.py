@@ -55,8 +55,69 @@ def _binary(name):
     return path
 
 
-def _run(arguments, executable, timeout=None):
+def _progress_seconds(value):
+    try:
+        hours, minutes, seconds = value.split(":")
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _run(arguments, executable, timeout=None, progress_callback=None):
     command = [_binary(executable)] + [str(value) for value in arguments]
+    if progress_callback is not None:
+        with tempfile.TemporaryFile() as error_output:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=error_output,
+                shell=False,
+            )
+            progress = {}
+            try:
+                for line in process.stdout:
+                    key, separator, value = (
+                        line.decode("utf-8", errors="replace")
+                        .strip()
+                        .partition("=")
+                    )
+                    if not separator:
+                        continue
+                    progress[key] = value
+                    if key == "progress":
+                        seconds = _progress_seconds(
+                            progress.get("out_time")
+                        )
+                        if seconds is None:
+                            try:
+                                seconds = (
+                                    int(progress["out_time_us"]) / 1_000_000
+                                )
+                            except (KeyError, TypeError, ValueError):
+                                seconds = None
+                        if seconds is not None:
+                            progress_callback(max(0.0, seconds))
+                        progress.clear()
+                returncode = process.wait(timeout=timeout)
+            finally:
+                if process.stdout is not None:
+                    process.stdout.close()
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+            error_output.seek(0)
+            error_message = error_output.read().decode(
+                "utf-8", errors="replace"
+            ).strip()
+        if returncode:
+            raise FFmpegError(
+                "{} failed with exit status {}: {}".format(
+                    executable, returncode, error_message
+                )
+            )
+        return b""
+
     result = subprocess.run(
         command,
         stdin=subprocess.DEVNULL,
@@ -145,6 +206,7 @@ def create_clip(
     width=640,
     height=360,
     frame_rate=30,
+    progress_callback=None,
 ):
     """Encode an accurate clip with standard streams; never modify the source."""
     if start_seconds < 0 or duration_seconds <= 0:
@@ -169,7 +231,9 @@ def create_clip(
     )
     arguments = [
         "-nostdin", "-hide_banner", "-loglevel", "error",
-        "-threads", str(threads), "-i", source_path,
+        "-threads", str(threads),
+        "-ss", "{:.6f}".format(start_seconds),
+        "-i", source_path,
     ]
     if media_type == "video":
         if video_has_audio is None:
@@ -186,7 +250,6 @@ def create_clip(
                 "-map", "0:v:0?", "-map", "1:a:0",
             ])
         arguments.extend([
-            "-ss", "{:.6f}".format(start_seconds),
             "-t", "{:.6f}".format(duration_seconds),
             "-filter_threads", "1",
             "-vf",
@@ -194,23 +257,31 @@ def create_clip(
             "pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p".format(
                 frame_rate, width, height, width, height
             ),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
             "-ac", "2", "-ar", "48000",
         ])
     else:
         arguments.extend([
-            "-ss", "{:.6f}".format(start_seconds),
             "-t", "{:.6f}".format(duration_seconds),
             "-map", "0:a:0?", "-vn", "-c:a", "aac", "-b:a", "64k",
             "-ac", "1", "-ar", "16000",
         ])
+    if progress_callback is not None:
+        arguments.extend(["-progress", "pipe:1", "-nostats"])
     arguments.extend([
         "-threads", str(threads), "-movflags", "+faststart", "-y",
         temporary_output,
     ])
     try:
-        _run(arguments, "ffmpeg")
+        if progress_callback is None:
+            _run(arguments, "ffmpeg")
+        else:
+            _run(
+                arguments,
+                "ffmpeg",
+                progress_callback=progress_callback,
+            )
         if not temporary_output.is_file() or temporary_output.stat().st_size == 0:
             raise FFmpegError("FFmpeg did not create a nonempty clip")
         os.replace(str(temporary_output), str(destination_path))

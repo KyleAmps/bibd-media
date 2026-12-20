@@ -52,9 +52,15 @@ the durable source for the full project brief.
   persist Good/Bad/Tie. Do not rank automatically in this workflow. The
   existing CLI ranking commands remain separate and explicit.
 - If BPM is not supplied, attempt estimation on at most the first three
-  audio-bearing files. Treat estimates as suggestions, reject weak periodicity,
-  require confirmation, and allow manual entry. Report the single-project-BPM
-  assumption and half/double-tempo ambiguity.
+  audio-bearing files using the user-selected 8/12/15-second window (12
+  seconds by default). Manual BPM skips detection. Treat estimates as
+  suggestions, reject weak periodicity, require confirmation, and allow manual
+  entry. Report the single-project-BPM assumption and half/double-tempo
+  ambiguity.
 - Do not eagerly encode all source segments or candidates. Persist virtual
   windows and render only the pair the user selects. Record this later-user
   change in `docs/DECISIONS.md`.
+- Probe no more than two source files concurrently, serialize catalog writes
+  and preserve deterministic result ordering, use x264 `ultrafast` for
+  generated video clips, and paginate GUI comparisons at 100 rows per page.
+  Keep rendering sequential.

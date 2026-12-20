@@ -46,7 +46,9 @@ class LazyProxyRenderer:
         )
         self.minimum_free_disk_gb = minimum_free_disk_gb
 
-    def render(self, candidate_id, ordered_clip_paths):
+    def render(
+        self, candidate_id, ordered_clip_paths, progress_callback=None
+    ):
         clip_paths = [Path(path).expanduser().resolve()
                       for path in ordered_clip_paths]
         if not clip_paths:
@@ -104,11 +106,20 @@ class LazyProxyRenderer:
                     "-vn", "-ac", "1", "-ar", "16000",
                     "-c:a", "aac", "-b:a", "32k",
                 ])
+            if progress_callback is not None:
+                arguments.extend(["-progress", "pipe:1", "-nostats"])
             arguments.extend([
                 "-threads", str(self.threads), "-movflags", "+faststart",
                 "-y", temporary_output,
             ])
-            _run(arguments, "ffmpeg")
+            if progress_callback is None:
+                _run(arguments, "ffmpeg")
+            else:
+                _run(
+                    arguments,
+                    "ffmpeg",
+                    progress_callback=progress_callback,
+                )
             if not temporary_output.is_file() or not temporary_output.stat().st_size:
                 raise RuntimeError("FFmpeg produced an empty proxy")
             os.replace(str(temporary_output), str(destination))

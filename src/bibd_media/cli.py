@@ -1,6 +1,7 @@
 """Command-line entry point for the complete local media workflow."""
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import math
 import sqlite3
@@ -231,14 +232,43 @@ def _expand_ingest_paths(paths):
     return expanded
 
 
+def _iter_ingest_probes(paths):
+    """Run at most two ffprobe subprocesses and yield results as they finish."""
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        source_paths = iter(enumerate(paths))
+        pending = {}
+
+        def submit_next():
+            try:
+                index, item = next(source_paths)
+            except StopIteration:
+                return False
+            future = executor.submit(probe_media, item[0])
+            pending[future] = (index, item)
+            return True
+
+        for _ in range(2):
+            if not submit_next():
+                break
+        while pending:
+            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
+                index, item = pending.pop(future)
+                yield index, item, future
+                submit_next()
+
+
 def _command_ingest(args, config):
     ensure_ffprobe()
     catalog = Catalog(_database_path(args, config))
     records = []
     skipped = []
-    for path, discovered_from_directory in _expand_ingest_paths(args.paths):
+    paths = _expand_ingest_paths(args.paths)
+    for index, (path, discovered_from_directory), probe in _iter_ingest_probes(
+        paths
+    ):
         try:
-            metadata = probe_media(path)
+            metadata = probe.result()
             media_type = (
                 metadata["media_type"]
                 if args.media_type == "auto"
@@ -261,7 +291,9 @@ def _command_ingest(args, config):
         except FFmpegError as error:
             if not discovered_from_directory:
                 raise
-            skipped.append({"path": str(path), "reason": str(error)})
+            skipped.append((
+                index, {"path": str(path), "reason": str(error)}
+            ))
             continue
         media_id = catalog.add_media_file(
             metadata["path"], media_type, metadata["duration_seconds"],
@@ -269,12 +301,14 @@ def _command_ingest(args, config):
             metadata["width"], metadata["height"], metadata["sample_rate"],
             metadata["channels"],
         )
-        records.append({
+        records.append((index, {
             "media_id": media_id,
             "path": metadata["path"],
             "media_type": media_type,
             "duration_seconds": metadata["duration_seconds"],
-        })
+        }))
+    records = [record for _, record in sorted(records)]
+    skipped = [item for _, item in sorted(skipped)]
     if not records:
         detail = "; ".join(
             "{}: {}".format(item["path"], item["reason"])

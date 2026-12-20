@@ -24,6 +24,35 @@ def test_tempo_detector_requires_eight_seconds_of_audio():
         estimate_bpm_from_envelope([0.0] * 200)
 
 
+def test_file_tempo_scan_uses_bounded_downsampled_pcm(monkeypatch):
+    observed = {}
+
+    def fake_chunks(
+        _path, sample_rate, channels, samples_per_chunk, threads
+    ):
+        observed.update({
+            "sample_rate": sample_rate,
+            "channels": channels,
+            "samples_per_chunk": samples_per_chunk,
+            "threads": threads,
+        })
+        for _ in range(1000):
+            observed["chunks"] = observed.get("chunks", 0) + 1
+            yield b"\0\0" * samples_per_chunk
+
+    monkeypatch.setattr(tempo, "iter_pcm_chunks", fake_chunks)
+    with pytest.raises(TempoDetectionError, match="no repeating onset"):
+        tempo.estimate_bpm_from_file("source.wav")
+
+    assert observed == {
+        "sample_rate": 8000,
+        "channels": 1,
+        "samples_per_chunk": 160,
+        "threads": 2,
+        "chunks": 750,
+    }
+
+
 def test_low_confidence_estimate_falls_back_to_next_source(monkeypatch):
     sources = [
         {
@@ -48,16 +77,22 @@ def test_low_confidence_estimate_falls_back_to_next_source(monkeypatch):
         },
     ]
 
-    def estimate(path):
+    observed_windows = []
+
+    def estimate(path, seconds=15):
+        observed_windows.append(seconds)
         if path == "first.wav":
             return [{"bpm": 90.0, "score": 0.04}]
         return [{"bpm": 120.0, "score": 0.8}]
 
     monkeypatch.setattr(tempo, "estimate_bpm_from_file", estimate)
-    result = detect_bpm_from_first_sources(sources)
+    result = detect_bpm_from_first_sources(
+        sources, analysis_seconds=12
+    )
 
     assert result["media_id"] == "second"
     assert result["bpm"] == 120.0
+    assert observed_windows == [12, 12]
     assert len(result["attempts"]) == 2
     assert "weak periodicity score" in result["attempts"][0]["error"]
 
@@ -72,7 +107,7 @@ def test_detection_returns_manual_fallback_after_first_three_fail(monkeypatch):
         for index in range(4)
     ]
 
-    def estimate(_path):
+    def estimate(_path, seconds=15):
         raise TempoDetectionError("no periodic beat")
 
     monkeypatch.setattr(tempo, "estimate_bpm_from_file", estimate)

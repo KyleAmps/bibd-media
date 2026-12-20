@@ -6,7 +6,7 @@ Source categories to verify and cite during implementation:
 - Projective plane constructions and PG(2,4) parameters.
 - FFmpeg seeking, frame accuracy, concat demuxer, and scaling/proxy behavior.
 - VS Code custom agent instructions and prompt-file deprecation notes.
-- Target Windows resource constraints.
+- Target Windows-machine resource constraints.
 - Bradley-Terry and Elo estimation, including tie handling.
 - Shot-sequence ordering and factorial permutation growth.
 

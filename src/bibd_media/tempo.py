@@ -94,9 +94,9 @@ def estimate_bpm_from_envelope(
 
 def estimate_bpm_from_file(
     path,
-    sample_rate=16000,
+    sample_rate=8000,
     frame_rate=50,
-    seconds=30,
+    seconds=15,
     threads=2,
 ):
     samples_per_frame = int(sample_rate / frame_rate)
@@ -127,7 +127,9 @@ def estimate_bpm_from_file(
     return estimate_bpm_from_envelope(frames, frame_rate=frame_rate)
 
 
-def detect_bpm_from_first_sources(media_files, maximum_sources=3):
+def detect_bpm_from_first_sources(
+    media_files, maximum_sources=3, analysis_seconds=15
+):
     attempts = []
     for media in list(media_files)[:maximum_sources]:
         if not media.get("channels"):
@@ -138,7 +140,9 @@ def detect_bpm_from_first_sources(media_files, maximum_sources=3):
             })
             continue
         try:
-            candidates = estimate_bpm_from_file(media["path"])
+            candidates = estimate_bpm_from_file(
+                media["path"], seconds=analysis_seconds
+            )
         except (OSError, TempoDetectionError, RuntimeError) as error:
             attempts.append({
                 "media_id": media["media_id"],

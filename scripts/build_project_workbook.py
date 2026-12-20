@@ -97,8 +97,8 @@ def main():
         ["Item", "Requirement / risk", "Mitigation"],
         [
             ["Review budget", "Too many candidates produce noisy rankings; scheduler has O(N^2) pair-table memory and approximately O(R*N^2) work.", "Enforce b * |G| <= R/3; at N=186, 17,205 potential pairs used 1.93 MB traced Python allocations."],
-            ["Memory", "Memory depends on source format, resolution, and the active media operation.", "Use media-specific free-RAM guards, one worker/two threads, and bounded streaming."],
-            ["Disk", "Proxy accumulation can consume the available storage.", "Enforce free disk guard, estimate proxy storage, clean after judging unless --keep."],
+            ["Memory", "Memory depends on source format, resolution, and the active media operation.", "Use 640 MB audio and 1500 MB video free-RAM guards, one render worker, at most two FFmpeg threads, and bounded streaming."],
+            ["Disk", "Proxy accumulation can exhaust available storage.", "Enforce free disk guard, estimate proxy storage, clean after judging unless --keep."],
             ["Directed balance", "Unordered BIBD pair balance does not imply order balance.", "Report ordered-pair coverage as a distinct metric."],
             ["Media variation", "FFmpeg seeking and concat behavior depend on streams/codecs.", "Normalize proxy streams and test with synthetic fixtures."],
             ["Human fatigue", "Audio review budget is limited by judge availability.", "Treat obtainable comparisons R as the ceiling; allow resumable sessions."],
