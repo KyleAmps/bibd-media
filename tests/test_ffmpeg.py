@@ -284,6 +284,137 @@ def test_audio_clip_and_proxy_render_are_streamable(
     assert renderer.discard(proxy) is True
 
 
+@requires_ffmpeg
+@pytest.mark.parametrize("media_type", ["audio", "video"])
+def test_higher_quality_collection_export_from_original_media(
+    media_type, request, tmp_path,
+):
+    from bibd_media.collection_export import save_sequence
+    from bibd_media.virtual_render import VirtualSegmentRenderer
+
+    source = request.getfixturevalue("synthetic_" + media_type)
+    stat = source.stat()
+    segments = {
+        "a": {
+            "segment_id": "a", "path": str(source), "start_seconds": 0.0,
+            "duration_seconds": 0.25, "size_bytes": stat.st_size,
+            "modified_ns": stat.st_mtime_ns, "channels": 1,
+            "media_type": media_type,
+        },
+        "b": {
+            "segment_id": "b", "path": str(source), "start_seconds": 0.25,
+            "duration_seconds": 0.25, "size_bytes": stat.st_size,
+            "modified_ns": stat.st_mtime_ns, "channels": 1,
+            "media_type": media_type,
+        },
+    }
+
+    class Catalog:
+        def expand_virtual_treatments(self, ids):
+            return ids
+
+        def get_virtual_segments(self, ids):
+            return [segments[item] for item in ids]
+
+    renderer = VirtualSegmentRenderer(
+        Catalog(), tmp_path / "scratch", media_type, width=1920, height=1080,
+        frame_rate=30, high_quality=True, minimum_free_ram_mb=0, minimum_free_disk_gb=0,
+    )
+    destination = tmp_path / ("saved.mp4" if media_type == "video" else "saved.m4a")
+    save_sequence(renderer, {
+        "candidate_id": "candidate", "ordered_clip_ids": ["a", "b"],
+    }, destination, 0)
+    metadata = probe_media(destination)
+    assert 0.45 <= metadata["duration_seconds"] <= 0.9
+    assert metadata["sample_rate"] == 48000
+    assert metadata["channels"] == 2
+    audio = next(s for s in metadata["streams"] if s["codec_type"] == "audio")
+    assert audio["codec_name"] == "aac"
+    if media_type == "video":
+        assert (metadata["width"], metadata["height"]) == (1920, 1080)
+        video = next(s for s in metadata["streams"] if s["codec_type"] == "video")
+        assert video["codec_name"] == "h264"
+        assert video["r_frame_rate"] == "30/1"
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("high_quality", [False, True])
+def test_collection_window_saves_selected_audio_end_to_end(
+    synthetic_audio, tmp_path, monkeypatch, high_quality,
+):
+    import time
+    import tkinter as tk
+    import bibd_media.gui as gui_module
+    from bibd_media.catalog import Catalog
+    from bibd_media.gui import MediaPlanGUI
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    try:
+        gui = MediaPlanGUI(root)
+        root.update()
+        gui.database = tmp_path / "catalog.sqlite"
+        gui.proxy_folder = tmp_path / "proxies"
+        gui.config["render"]["minimum_free_disk_gb"] = 0
+        catalog = Catalog(gui.database)
+        stat = synthetic_audio.stat()
+        media_id = catalog.add_media_file(
+            synthetic_audio, "audio", 1, stat.st_size, stat.st_mtime_ns,
+            sample_rate=44100, channels=1,
+        )
+        gui.plan_id = catalog.create_beat_grid_plan(
+            "audio", 120, 4, 1, 0.25, 0,
+            [{"media_id": media_id, "available_segments": 2, "selected_ordinals": [0, 1]}],
+            [
+                {"segment_id": "a", "media_id": media_id, "ordinal": 0,
+                 "start_seconds": 0, "duration_seconds": 0.25},
+                {"segment_id": "b", "media_id": media_id, "ordinal": 1,
+                 "start_seconds": 0.25, "duration_seconds": 0.25},
+            ],
+        )
+        gui.media_type_var.set("audio")
+        gui.candidates = {
+            "first": {"candidate_id": "first", "ordered_clip_ids": ["a", "b"]},
+            "second": {"candidate_id": "second", "ordered_clip_ids": ["b", "a"]},
+        }
+        gui._open_sequence_preview("Collection", "Choose sequences.", [
+            {"candidate_id": "first", "label": "1 - 2"},
+            {"candidate_id": "second", "label": "2 - 1"},
+        ])
+        gui._toggle_collection_save("first")
+        context = gui.sequence_preview_context
+        context["destination_var"].set(str(tmp_path))
+        dialogs = []
+        monkeypatch.setattr(
+            gui_module.messagebox, "showinfo",
+            lambda heading, text, **_kwargs: dialogs.append((heading, text)),
+        )
+        gui._choose_collection_quality()
+        root.update()
+        dialog = next(
+            child for child in context["window"].winfo_children()
+            if isinstance(child, tk.Toplevel)
+        )
+        buttons = dialog.winfo_children()[0].winfo_children()[1].winfo_children()
+        choice = "Render higher quality" if high_quality else "Save previews"
+        next(button for button in buttons if button["text"] == choice).invoke()
+        deadline = time.monotonic() + 30
+        while gui.busy and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.02)
+        assert not gui.busy
+        assert dialogs and dialogs[-1][0] == "Collection saved"
+        output = tmp_path / "sequence-001.m4a"
+        metadata = probe_media(output)
+        assert metadata["sample_rate"] == (48000 if high_quality else 16000)
+        assert metadata["channels"] == (2 if high_quality else 1)
+        assert not (tmp_path / "sequence-002.m4a").exists()
+    finally:
+        root.destroy()
+
+
 def test_missing_ffmpeg_is_reported(monkeypatch, tmp_path):
     import bibd_media.ffmpeg as ffmpeg_module
 

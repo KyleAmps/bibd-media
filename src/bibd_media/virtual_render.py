@@ -24,6 +24,7 @@ class VirtualSegmentRenderer:
         minimum_free_ram_mb=None,
         minimum_free_disk_gb=10,
         progress_callback=None,
+        high_quality=False,
     ):
         self.catalog = catalog
         self.output_dir = Path(output_dir).expanduser().resolve()
@@ -41,6 +42,7 @@ class VirtualSegmentRenderer:
         )
         self.minimum_free_disk_gb = minimum_free_disk_gb
         self.progress_callback = progress_callback
+        self.high_quality = high_quality
         self.last_work_seconds = 0.0
         self.candidate_renderer = LazyProxyRenderer(
             self.candidate_dir,
@@ -52,6 +54,7 @@ class VirtualSegmentRenderer:
             keep=True,
             minimum_free_ram_mb=self.minimum_free_ram_mb,
             minimum_free_disk_gb=minimum_free_disk_gb,
+            high_quality=high_quality,
         )
 
     def _segment_path(self, segment_id):
@@ -100,6 +103,7 @@ class VirtualSegmentRenderer:
             height=self.height,
             frame_rate=self.frame_rate,
             progress_callback=progress_callback,
+            high_quality=self.high_quality,
         )
 
     def candidate_work_seconds(self, candidate_id, ordered_segment_ids):

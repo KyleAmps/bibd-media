@@ -213,6 +213,7 @@ def create_clip(
     height=360,
     frame_rate=30,
     progress_callback=None,
+    high_quality=False,
 ):
     """Encode an accurate clip with standard streams; never modify the source."""
     if start_seconds < 0 or duration_seconds <= 0:
@@ -263,15 +264,19 @@ def create_clip(
             "pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p".format(
                 frame_rate, width, height, width, height
             ),
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
-            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+            "-c:v", "libx264", "-preset", "medium" if high_quality else "ultrafast",
+            "-crf", "18" if high_quality else "26",
+            "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-b:a", "256k" if high_quality else "96k",
             "-ac", "2", "-ar", "48000",
         ])
     else:
         arguments.extend([
             "-t", "{:.6f}".format(duration_seconds),
-            "-map", "0:a:0?", "-vn", "-c:a", "aac", "-b:a", "64k",
-            "-ac", "1", "-ar", "16000",
+            "-map", "0:a:0?", "-vn", "-c:a", "aac",
+            "-b:a", "256k" if high_quality else "64k",
+            "-ac", "2" if high_quality else "1",
+            "-ar", "48000" if high_quality else "16000",
         ])
     if progress_callback is not None:
         arguments.extend(["-progress", "pipe:1", "-nostats"])

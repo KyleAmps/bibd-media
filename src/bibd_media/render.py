@@ -24,6 +24,7 @@ class LazyProxyRenderer:
         keep=False,
         minimum_free_ram_mb=None,
         minimum_free_disk_gb=10,
+        high_quality=False,
     ):
         if media_type not in ("video", "audio"):
             raise ValueError("media_type must be 'video' or 'audio'")
@@ -45,6 +46,7 @@ class LazyProxyRenderer:
             else minimum_free_ram_mb_for_media_type(media_type)
         )
         self.minimum_free_disk_gb = minimum_free_disk_gb
+        self.high_quality = high_quality
 
     def render(
         self, candidate_id, ordered_clip_paths, progress_callback=None
@@ -98,13 +100,17 @@ class LazyProxyRenderer:
                     "pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1".format(
                         self.width, self.height, self.width, self.height
                     ),
-                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
-                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k",
+                    "-c:v", "libx264",
+                    "-preset", "medium" if self.high_quality else "ultrafast",
+                    "-crf", "18" if self.high_quality else "30",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    "-b:a", "256k" if self.high_quality else "64k",
                 ])
             else:
                 arguments.extend([
-                    "-vn", "-ac", "1", "-ar", "16000",
-                    "-c:a", "aac", "-b:a", "32k",
+                    "-vn", "-ac", "2" if self.high_quality else "1",
+                    "-ar", "48000" if self.high_quality else "16000",
+                    "-c:a", "aac", "-b:a", "256k" if self.high_quality else "32k",
                 ])
             if progress_callback is not None:
                 arguments.extend(["-progress", "pipe:1", "-nostats"])

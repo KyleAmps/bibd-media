@@ -899,6 +899,17 @@ class Catalog:
                 (candidate_id,),
             )
 
+    def clear_candidate_good(self, candidate_id):
+        with self.connection() as connection:
+            if connection.execute(
+                "SELECT 1 FROM candidates WHERE candidate_id = ?", (candidate_id,)
+            ).fetchone() is None:
+                raise KeyError("unknown candidate id: {}".format(candidate_id))
+            connection.execute(
+                "DELETE FROM candidate_judgments WHERE candidate_id = ?",
+                (candidate_id,),
+            )
+
     def update_candidate_status(self, candidate_id, status):
         if status not in ("pending", "rendered", "judged"):
             raise ValueError("invalid candidate status: {}".format(status))

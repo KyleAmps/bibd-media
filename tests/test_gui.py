@@ -8,6 +8,7 @@ from bibd_media.gui import (
     MediaPlanGUI,
     _candidate_page,
     _elapsed_label,
+    _initial_segment_key,
     _ordering_for,
     _sequence_label,
     _source_inventory_lines,
@@ -81,6 +82,11 @@ class FakeRowTable:
         if option == "values":
             return self.items[item]
         return {"values": self.items[item]}
+
+    def set(self, item, column, value):
+        values = list(self.items[item])
+        values[{"sequence": 0, "result": 1, "wait": 2}[column]] = value
+        self.items[item] = values
 
 
 class FakeText:
@@ -159,13 +165,13 @@ def test_main_starts_maximized(monkeypatch, platform):
 
 def test_review_controls_remain_visible_and_usable_when_resizing(monkeypatch):
     import tkinter as tk
+    import tkinter.font as tkfont
 
     calls = []
     methods = {
         "_play_current": "play",
         "_pause_playback": "pause",
         "_stop_playback": "stop",
-        "_record_candidate_good": "good",
     }
     for method, name in methods.items():
         monkeypatch.setattr(
@@ -186,7 +192,7 @@ def test_review_controls_remain_visible_and_usable_when_resizing(monkeypatch):
         buttons = [
             gui.build_review_button,
             gui.play_current_button, gui.pause_button, gui.stop_button,
-            gui.good_button, gui.refine_button,
+            gui.refine_button,
             gui.finish_button, gui.previous_page_button, gui.next_page_button,
         ]
 
@@ -212,6 +218,12 @@ def test_review_controls_remain_visible_and_usable_when_resizing(monkeypatch):
                         parent.winfo_rooty() + parent.winfo_height()
                     )
                     parent = parent.master
+            font = tkfont.nametofont("TkDefaultFont")
+            for button in (
+                gui.build_review_button, gui.refine_button, gui.finish_button,
+                gui.previous_page_button, gui.next_page_button,
+            ):
+                assert button.winfo_width() >= font.measure(button["text"]) + 18
 
         assert_buttons_visible()
         assert all(button.master is gui.review_controls for button in buttons)
@@ -242,10 +254,10 @@ def test_review_controls_remain_visible_and_usable_when_resizing(monkeypatch):
         root.geometry("1060x760")
         root.update()
         assert_buttons_visible()
-        for button in buttons[1:5]:
+        for button in buttons[1:4]:
             button.configure(state="normal")
             button.invoke()
-        assert calls == ["play", "pause", "stop", "good"]
+        assert calls == ["play", "pause", "stop"]
     finally:
         root.destroy()
 
@@ -328,7 +340,7 @@ def test_segment_confirmation_is_at_top_and_review_icons_share_a_style():
         assert root.title() == "B.I.M.B.O."
         assert any(
             widget.cget("text") == (
-                "Hi! Welcome to B.I.M.B.O.! The media palette tool for sonci "
+                "Hi! Welcome to B.I.M.B.O.! The media palette tool for sonic "
                 "and visual artists. B.I.M.B.O. stands for Balanced Incomplete "
                 "Media Block Oberver and is not a slur against women. "
                 "Fight the power! Enjoy!"
@@ -351,10 +363,11 @@ def test_segment_confirmation_is_at_top_and_review_icons_share_a_style():
         )
         buttons = [
             gui.play_current_button, gui.pause_button,
-            gui.stop_button, gui.good_button,
+            gui.stop_button,
         ]
-        assert [button["text"] for button in buttons] == ["▶", "❚❚", "■", "✓"]
+        assert [button["text"] for button in buttons] == ["▶", "❚❚", "■"]
         assert {button["style"] for button in buttons} == {"Icon.TButton"}
+        assert not hasattr(gui, "good_button")
         assert gui.refine_button["text"] == "Iterate"
         assert not hasattr(gui, "play_final_button")
     finally:
@@ -407,6 +420,173 @@ def test_audio_omits_video_surfaces_in_review_and_sequence_previews(item_count):
         root.destroy()
 
 
+def test_collection_maximizes_and_reserves_space_for_video():
+    import sys
+    import tkinter as tk
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    try:
+        gui = MediaPlanGUI(root)
+        gui.media_type_var.set("video")
+        if sys.platform == "win32":
+            root.state("zoomed")
+        root.update()
+        items = [
+            {"candidate_id": str(index), "label": "Sequence {}".format(index)}
+            for index in range(12)
+        ]
+        gui._open_sequence_preview("Collection", "Choose a sequence.", items)
+        root.update()
+        context = gui.sequence_preview_context
+        window, table, surface = context["window"], context["table"], context["surface"]
+        if sys.platform == "win32":
+            assert window.state() == "zoomed"
+        else:
+            assert window.winfo_width() >= window.winfo_screenwidth()
+        assert int(table["height"]) == 5
+        fifth = table.bbox("4")
+        sixth = table.bbox("5")
+        assert fifth and fifth[1] + fifth[3] <= table.winfo_height()
+        assert not sixth or sixth[1] >= table.winfo_height() - 2
+        assert surface.winfo_ismapped()
+        assert surface.winfo_height() > table.winfo_height()
+        table.see("11")
+        root.update()
+        assert table.bbox("11")
+        assert table.yview()[0] > 0
+    finally:
+        root.destroy()
+
+
+def test_collection_save_cells_and_quality_dialog(tmp_path, monkeypatch):
+    import tkinter as tk
+    import bibd_media.gui as gui_module
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    try:
+        gui = MediaPlanGUI(root)
+        root.update()
+        gui.plan_id = "plan"
+        gui.media_type_var.set("video")
+        gui.database = tmp_path / "catalog.sqlite"
+        gui.candidates = {
+            "a": {"candidate_id": "a", "ordered_clip_ids": ["one"]},
+            "b": {"candidate_id": "b", "ordered_clip_ids": ["two"]},
+        }
+        monkeypatch.setattr(gui_module, "high_quality_work_seconds", lambda *_args: 125)
+        previews = []
+        gui._play_selected_sequence = lambda table: previews.append(table.selection())
+        gui._open_sequence_preview("Collection", "Choose sequences.", [
+            {"candidate_id": "a", "label": "1 - 2"},
+            {"candidate_id": "b", "label": "2 - 1"},
+        ])
+        root.update()
+        context = gui.sequence_preview_context
+        table = context["table"]
+        assert table["columns"] == ("sequence", "save")
+        x, y, width, height = table.bbox("b", "save")
+        table.event_generate("<Button-1>", x=x + width // 2, y=y + height // 2)
+        root.update()
+        assert context["selected_for_save"] == {"b"}
+        assert table.set("b", "save") == "✓"
+        assert not previews
+        context["destination_var"].set(str(tmp_path))
+        chosen = []
+        gui._start_collection_export = (
+            lambda dialog, exports, high: (chosen.append((exports, high)), dialog.destroy())
+        )
+        gui._choose_collection_quality()
+        root.update()
+        dialog = next(
+            child for child in context["window"].winfo_children()
+            if isinstance(child, tk.Toplevel)
+        )
+        body = dialog.winfo_children()[0]
+        assert "2m 05s" in body.winfo_children()[0]["text"]
+        assert "uncalibrated" in body.winfo_children()[0]["text"]
+        buttons = body.winfo_children()[1].winfo_children()
+        next(button for button in buttons if button["text"] == "Render higher quality").invoke()
+        assert chosen[0][1] is True
+        assert chosen[0][0][0][0]["candidate_id"] == "b"
+        assert chosen[0][0][0][1].name == "sequence-002.mp4"
+        gui.collection_finalized = True
+        gui._close_sequence_preview(context["window"])
+        assert not gui.collection_finalized
+        assert str(gui.finish_button["state"]) == "normal"
+    finally:
+        root.destroy()
+
+
+def test_collection_export_reports_partial_success_and_cleans_scratch(tmp_path, monkeypatch):
+    import bibd_media.gui as gui_module
+
+    events = []
+    saved = []
+
+    class Renderer:
+        def __init__(self, _catalog, scratch, media_type, **kwargs):
+            assert media_type == "audio"
+            assert kwargs["high_quality"]
+            assert (kwargs["width"], kwargs["height"]) == (1920, 1080)
+            self.scratch = scratch
+
+    def save(_renderer, candidate, destination, _minimum):
+        if candidate["candidate_id"] == "b":
+            raise OSError("disk full")
+        destination.write_bytes(b"saved")
+        saved.append(destination)
+
+    monkeypatch.setattr(gui_module, "VirtualSegmentRenderer", Renderer)
+    monkeypatch.setattr(gui_module, "save_sequence", save)
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.database = tmp_path / "catalog.sqlite"
+    gui.config = {"render": {"minimum_free_disk_gb": 0}}
+    gui._emit = events.append
+    exports = [
+        ({"candidate_id": item}, tmp_path / (item + ".m4a"))
+        for item in ("a", "b")
+    ]
+    gui._export_collection(exports, True, "plan", "audio")
+    assert events[-1]["kind"] == "collection_export_error"
+    assert "disk full" in events[-1]["text"]
+    assert events[-1]["paths"] == [str(saved[0])]
+    assert not list(tmp_path.glob(".bimbo-export-*"))
+
+
+def test_collection_export_requires_destination_and_refuses_existing_file(tmp_path, monkeypatch):
+    import bibd_media.gui as gui_module
+
+    messages = []
+    monkeypatch.setattr(
+        gui_module.messagebox, "showerror",
+        lambda title, text, **_kwargs: messages.append((title, text)),
+    )
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.busy = False
+    destination = FakeVariable()
+    gui.sequence_preview_context = {
+        "window": object(), "selected_for_save": {"a"},
+        "candidate_ids": ("a",), "destination_var": destination,
+    }
+    gui.media_type_var = FakeVariable()
+    gui.media_type_var.set("audio")
+    gui.candidates = {"a": {"candidate_id": "a", "ordered_clip_ids": ["one"]}}
+    gui._choose_collection_quality()
+    assert messages[-1][0] == "Choose a destination"
+    destination.set(str(tmp_path))
+    existing = tmp_path / "sequence-001.m4a"
+    existing.write_bytes(b"existing")
+    gui._choose_collection_quality()
+    assert messages[-1][0] == "Files already exist"
+    assert existing.read_bytes() == b"existing"
+
+
 def test_elapsed_label_uses_minute_and_second_units():
     assert _elapsed_label(0) == "0m 00s"
     assert _elapsed_label(125.9) == "2m 05s"
@@ -448,7 +628,7 @@ def test_candidate_table_populates_all_21_pilot_rows():
     assert len(gui.table.items) == 21
     assert gui.page_label.text.endswith("sequences 1–21 of 21")
     assert next(iter(gui.table.items.values())) == (
-        1, "Estimating...", "Sequence 1", "-"
+        "Sequence 1", "-", "Estimating..."
     )
 
 
@@ -529,7 +709,7 @@ def test_details_tab_contains_design_text_and_review_has_wait_column():
             "1. Plan", "2. Edit", "3. Review", "4. Details",
         ]
         assert gui.design_preview.master.master == gui.details_tab
-        assert gui.table["columns"] == ("number", "wait", "sequence", "result")
+        assert gui.table["columns"] == ("sequence", "result", "wait")
         gui._set_design_preview([("Plan overview", "Current design")])
         assert "Current design" in gui.design_preview.get("1.0", "end")
     finally:
@@ -559,7 +739,7 @@ def test_review_table_updates_wait_column_without_rebuilding_rows():
         gui._populate_candidate_page()
         root.update()
         assert gui.table.item("candidate", "values") == (
-            "1", "~15s*", "First", "-"
+            "First", "-", "~15s*"
         )
     finally:
         root.destroy()
@@ -756,7 +936,7 @@ def test_review_video_renders_without_low_memory_confirmation(
     assert removed == ([] if expected else ["candidate"])
 
 
-def test_cancel_low_memory_final_preview_does_not_render():
+def test_collection_preview_does_not_interrupt_for_low_memory():
     gui = MediaPlanGUI.__new__(MediaPlanGUI)
     gui.busy = False
     table = FakeTable(("candidate",))
@@ -774,8 +954,8 @@ def test_cancel_low_memory_final_preview_does_not_render():
 
     gui._play_selected_sequence(table)
 
-    assert not calls
-    assert "cancelled" in status.get()
+    assert len(calls) == 1
+    assert "Rendering" in status.get()
 
 
 def test_good_candidate_winners_are_deduplicated_as_sequences():
@@ -804,7 +984,7 @@ def test_good_candidate_winners_are_deduplicated_as_sequences():
     assert gui._winning_candidate_ids() == ["candidate-a", "candidate-b"]
 
 
-def test_a_is_good_persists_positive_decision(monkeypatch):
+def test_decision_toggle_persists_and_updates_refinement(monkeypatch):
     import bibd_media.gui as gui_module
 
     saved = []
@@ -814,7 +994,10 @@ def test_a_is_good_persists_positive_decision(monkeypatch):
             pass
 
         def record_candidate_good(self, candidate_id):
-            saved.append(candidate_id)
+            saved.append(("good", candidate_id))
+
+        def clear_candidate_good(self, candidate_id):
+            saved.append(("clear", candidate_id))
 
     monkeypatch.setattr(gui_module, "Catalog", FakeCatalog)
     gui = MediaPlanGUI.__new__(MediaPlanGUI)
@@ -823,9 +1006,8 @@ def test_a_is_good_persists_positive_decision(monkeypatch):
     gui.rows = {"candidate-1": {"outcome": None}}
     gui.table = FakeRowTable()
     gui.table.items["candidate-1"] = (
-        1, "~10s*", "Sequence 1", "-"
+        "1; 2", "-", "~10s*"
     )
-    gui.good_button = FakeButton()
     gui.status_var = FakeVariable()
     gui.plan_id = "plan-1"
     gui.busy = False
@@ -838,13 +1020,104 @@ def test_a_is_good_persists_positive_decision(monkeypatch):
     gui.candidate_rows[0]["candidate_id"] = "candidate-1"
     gui.refine_button = FakeButton()
 
-    gui._record_candidate_good()
+    gui._toggle_candidate_good("candidate-1")
 
-    assert saved == ["candidate-1"]
+    assert saved == [("good", "candidate-1")]
     assert gui.rows["candidate-1"]["outcome"] == "good"
-    assert gui.table.items["candidate-1"] == [1, "~10s*", "Sequence 1", "✓"]
-    assert gui.good_button.state == "disabled"
+    assert gui.table.items["candidate-1"] == ["1; 2", "✓", "~10s*"]
     assert gui.refine_button.state == "normal"
+    gui._toggle_candidate_good("candidate-1")
+    assert saved[-1] == ("clear", "candidate-1")
+    assert gui.rows["candidate-1"]["outcome"] is None
+    assert gui.table.items["candidate-1"] == ["1; 2", "-", "~10s*"]
+    assert gui.refine_button.state == "disabled"
+
+
+def test_decision_cell_click_toggles_without_selecting_or_rendering(monkeypatch):
+    import tkinter as tk
+    import bibd_media.gui as gui_module
+
+    saved = []
+
+    class FakeCatalog:
+        def __init__(self, _database):
+            pass
+
+        def record_candidate_good(self, candidate_id):
+            saved.append(("good", candidate_id))
+
+        def clear_candidate_good(self, candidate_id):
+            saved.append(("clear", candidate_id))
+
+    monkeypatch.setattr(gui_module, "Catalog", FakeCatalog)
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    try:
+        gui = MediaPlanGUI(root)
+        gui.plan_id = "plan"
+        gui.candidate_rows = [
+            {"candidate_id": "a", "label": "1; 2", "outcome": None},
+            {"candidate_id": "b", "label": "2; 1", "outcome": None},
+        ]
+        gui.rows = {row["candidate_id"]: row for row in gui.candidate_rows}
+        gui.candidates = {
+            "a": {"ordered_clip_ids": ["one", "two"]},
+            "b": {"ordered_clip_ids": ["two", "one"]},
+        }
+        gui._schedule_wait_estimates = lambda *_args: None
+        renders = []
+        gui._render_selected_candidate = lambda: renders.append(True)
+        gui._populate_candidate_page()
+        gui.notebook.tab(gui.review_tab, state="normal")
+        gui.notebook.select(gui.review_tab)
+        root.update()
+        x, y, width, height = gui.table.bbox("b", "result")
+        gui.table.event_generate("<Button-1>", x=x + width // 2, y=y + height // 2)
+        root.update()
+        assert saved == [("good", "b")]
+        assert gui.table.set("b", "result") == "✓"
+        assert not gui.table.selection()
+        assert renders == []
+        gui.table.event_generate("<Button-1>", x=x + width // 2, y=y + height // 2)
+        root.update()
+        assert saved[-1] == ("clear", "b")
+        assert gui.table.set("b", "result") == "-"
+        gui.table.focus("a")
+        gui._review_table_space(None)
+        assert saved[-1] == ("good", "a")
+        gui.busy = True
+        gui._review_table_space(None)
+        assert saved[-1] == ("good", "a")
+    finally:
+        root.destroy()
+
+
+def test_initial_segment_key_and_rows_use_stable_segment_numbers(monkeypatch):
+    import bibd_media.gui as gui_module
+
+    segments = [
+        {"segment_id": "a", "path": "same.wav", "start_seconds": 1.25,
+         "duration_seconds": 0.5},
+        {"segment_id": "b", "path": "same.wav", "start_seconds": 3.0,
+         "duration_seconds": 2.0},
+        {"segment_id": "c", "path": "other.wav", "start_seconds": 0.0,
+         "duration_seconds": 1.0},
+    ]
+    details = {"segments": segments}
+    candidate = {"candidate_id": "c1", "outcome": None}
+    catalog = SimpleNamespace(list_candidate_review_rows=lambda _design: [candidate])
+    monkeypatch.setattr(
+        gui_module, "summarize_candidate_segments",
+        lambda _catalog, _candidates: {"c1": [segments[1], segments[0], segments[1]]},
+    )
+    _, rows = gui_module._candidate_rows(catalog, "later-design", details)
+    assert rows[0]["label"] == "2; 1; 2"
+    key = _initial_segment_key(details)
+    assert "1: same.wav | start 1.250000s | end 1.750000s | duration 0.500000s" in key
+    assert "2: same.wav | start 3.000000s | end 5.000000s | duration 2.000000s" in key
+    assert "3: other.wav" in key
 
 
 def test_refine_uses_good_winners_without_requiring_ffmpeg():
@@ -998,6 +1271,7 @@ def test_render_progress_is_numeric_and_visible():
     gui.closing = False
     gui.operation_started_at = time.monotonic()
     gui.status_var = FakeVariable()
+    gui.sequence_preview_context = None
 
     gui._handle_event({
         "kind": "render_progress",
@@ -1514,6 +1788,9 @@ def test_gui_builds_three_treatment_refinement(tmp_path, monkeypatch):
         gui._build_review()
         wait_until_ready()
         assert len(gui.candidate_rows) == 42
+        initial_segments = catalog.get_beat_grid_plan(gui.plan_id)["segments"]
+        key = _initial_segment_key({"segments": initial_segments})
+        assert key in gui.design_preview.get("1.0", "end")
         gui.block_size_var.set("4")
         gui._confirm_review_parameters()
         wait_until_ready()
@@ -1528,6 +1805,15 @@ def test_gui_builds_three_treatment_refinement(tmp_path, monkeypatch):
         assert len(gui.candidate_rows) == 168
         assert catalog.get_design(gui.design_id)["k"] == 4
         assert "joins 4 whole" in gui.design_preview.get("1.0", "end")
+        assert key in gui.design_preview.get("1.0", "end")
+        numbers = {
+            segment["segment_id"]: str(index)
+            for index, segment in enumerate(initial_segments, start=1)
+        }
+        row = gui.candidate_rows[0]
+        candidate = gui.candidates[row["candidate_id"]]
+        expanded = catalog.expand_virtual_treatments(candidate["ordered_clip_ids"])
+        assert row["label"] == "; ".join(numbers[segment] for segment in expanded)
         for row in gui.candidate_rows[:7]:
             row["outcome"] = "good"
         gui._update_refinement_controls()
@@ -1537,6 +1823,7 @@ def test_gui_builds_three_treatment_refinement(tmp_path, monkeypatch):
         assert gui.level == 3
         assert catalog.get_design(gui.design_id)["k"] == 3
         assert len(gui.candidate_rows) == 42
+        assert key in gui.design_preview.get("1.0", "end")
     finally:
         root.destroy()
 
@@ -1820,15 +2107,10 @@ def test_gui_plan_automatically_selects_ordering_by_source_count(
     assert events[-1]["plan"]["order_mode"] == expected_mode
     assert len(events[-1]["rows"]) == expected_rows
     details = events[-1]["plan_details"]
-    unselected = {
-        number for source, number in zip(
-            details["sources"], _source_numbers(details).values()
-        ) if not source["selected_ordinals"]
-    }
     for row in events[-1]["rows"]:
-        assert "Source" not in row["label"]
-        row_numbers = {part.split(" — ")[0] for part in row["label"].split("; ")}
-        assert row_numbers.isdisjoint(unselected)
+        row_numbers = row["label"].split("; ")
+        assert len(row_numbers) == 2
+        assert all(number in {str(n) for n in range(1, 8)} for number in row_numbers)
     candidates = catalog.list_candidates(events[-1]["plan"]["design_id"])
     orders = {tuple(candidate["ordered_clip_ids"]) for candidate in candidates}
     if source_count == 9:
@@ -1930,15 +2212,20 @@ def test_finish_as_collection_opens_the_terminal_winner(monkeypatch):
             pass
 
         def get_beat_grid_plan(self, _plan_id):
-            return {}
+            return {"segments": [{"segment_id": "one"}, {"segment_id": "two"}]}
 
     monkeypatch.setattr(gui_module, "Catalog", FakeCatalog)
-    monkeypatch.setattr(gui_module, "_candidate_label", lambda *_args: "Final")
+    monkeypatch.setattr(
+        gui_module, "summarize_candidate_segments",
+        lambda *_args: {"winner": [{"segment_id": "two"}, {"segment_id": "one"}]},
+    )
     gui = MediaPlanGUI.__new__(MediaPlanGUI)
     gui.database = "catalog.sqlite"
     gui.plan_id = "plan"
     gui.final_candidate_id = "winner"
-    gui.candidates = {"winner": {"ordered_clip_ids": ["one", "two"]}}
+    gui.candidates = {
+        "winner": {"candidate_id": "winner", "ordered_clip_ids": ["one", "two"]}
+    }
     gui.status_var = FakeVariable()
     gui._update_refinement_controls = lambda: None
     opened = []
@@ -1949,7 +2236,9 @@ def test_finish_as_collection_opens_the_terminal_winner(monkeypatch):
     gui._finish_as_collection(dialog)
 
     assert destroyed == [True]
-    assert opened[0][2] == [{"candidate_id": "winner", "label": "Final"}]
+    assert opened[0][2] == [{"candidate_id": "winner", "label": "2 - 1"}]
+    assert "1 distinct good sequence(s)" in opened[0][1]
+    assert "Low RAM" in opened[0][1]
     assert gui.workflow_finished and gui.collection_finalized
 
 
@@ -2009,7 +2298,6 @@ def test_candidate_ready_autoplays_and_enables_positive_review_controls():
     gui.status_var = FakeVariable()
     gui.player_status_var = FakeVariable()
     gui.play_current_button = FakeButton()
-    gui.good_button = FakeButton()
     gui.pause_button = FakeButton()
     gui.stop_button = FakeButton()
     gui.closing = False
@@ -2031,7 +2319,6 @@ def test_candidate_ready_autoplays_and_enables_positive_review_controls():
     assert played == [True]
     assert gui.active_rendered == "candidate.m4a"
     assert gui.play_current_button.state == "normal"
-    assert gui.good_button.state == "normal"
     assert gui.analyze_button.state == "normal"
 
 

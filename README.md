@@ -8,13 +8,12 @@ It works locally and does not upload your media.
 The interface uses original geometric artwork and a high-contrast dark theme;
 no third-party artwork is included.
 
-**Early development:** the current GUI supports segment editing and sequence
-preview, but does **not** export a finished sequence or collection. Playback
-and seeking with your own media still need testing. There is no packaged
-installer or published release yet.
+**Early development:** the GUI supports segment editing, sequence preview and
+experimental sequence export. Playback and exports with your own media still
+need testing. There is no packaged installer or published release yet.
 
 The current development version is on
-[`feature/visual-segment-editor`](https://github.com/KyleAmps/bibd-media/tree/feature/visual-segment-editor);
+[`feature/collection-export`](https://github.com/KyleAmps/bibd-media/tree/feature/collection-export);
 the default `main` branch is an older scaffold. The instructions below are for
 the development branch. They require some familiarity with Windows
 PowerShell and installing software.
@@ -42,7 +41,7 @@ You need:
 2. Choose a folder where you want the app, then download the current branch:
 
    ```powershell
-   git clone --branch feature/visual-segment-editor https://github.com/KyleAmps/bibd-media.git bibd-media
+   git clone --branch feature/collection-export https://github.com/KyleAmps/bibd-media.git bibd-media
    cd .\bibd-media
    ```
 
@@ -84,14 +83,16 @@ The application starts maximized, with standard window controls available.
    `k` at `2` and choose **Confirm parameters** beside it. Each row is
    one ordered sequence, not a side-by-side comparison.
 4. Select a row and wait for its low-resolution preview to render and play.
-   Select **✓** to keep a sequence for refinement; unmarked sequences are
-   excluded from the next level. Video projects have a draggable divider
+   Click its **Decision** cell to toggle **✓** (keep) and **-** (unmarked);
+   unmarked sequences are excluded from the next level. See **4. Details**
+   for the initial segment number key. Video projects have a draggable divider
    between the table and player. Audio projects use the space for the table
    and retain the playback controls. The **Est. wait** column is an approximate
    render time; `*` marks an uncalibrated first estimate.
 5. After marking sequences, choose **Iterate**
    to explore combinations of retained sequences. **Finish / exit options**
-   offers a collection preview or exit; it does not export a final file.
+   offers a collection preview or exit. In the collection, tick the Save cells,
+   choose a destination folder and select **Save selected…**.
 
 Open **4. Details** for the plan overview, BIBD and ordering information.
 
@@ -104,7 +105,7 @@ See the
 ## Current limitations
 
 - The GUI is a development preview, not a finished production workflow.
-  Final and collection views are previews only; they do not export media.
+  Exports re-encode media and do not preserve project effects or metadata.
 - The GUI records **Good** decisions; it does not perform blind pairwise
   comparisons or rank sequences. A separate command-line workflow supports
   those comparisons and Bradley-Terry/Elo ranking.
@@ -116,8 +117,8 @@ See the
   item-speed processing are not applied to previews.
 - Encoding is lazy, so the first preview can take time. GUI previews require
   at least 10 GB free disk. Below the configured advisory RAM level (default
-  640 MB audio, 1500 MB video), audio review and final previews warn and let
-  you cancel or continue. Video review starts without a warning; low memory
+  640 MB audio, 1500 MB video), audio review asks before rendering. Video
+  review and collection previews do not interrupt with a prompt; low memory
   can cause severe slowdowns, failure or a system freeze.
 - Source media is read-only. Decisions and proxy files are stored locally in
   the project directory; keep backups of anything important.
@@ -199,8 +200,8 @@ candidates increase total render time and proxy storage; the review-budget and
 disk guards bound those costs. Clipping and proxy rendering use one worker and
 at most two FFmpeg threads.
 The CLI refuses video work below 1500 MB free RAM and audio work below 640 MB.
-GUI audio review and final previews warn instead; GUI video review does not
-interrupt playback for a warning. Both workflows require at least 10 GB free
+GUI audio review warns instead; GUI video review and collection previews do
+not interrupt playback for a warning. Both workflows require at least 10 GB free
 disk. The RAM levels are not the amount the operation is expected to consume.
 Frame/sample decoding uses
 bounded stdout chunks; whole media is never loaded into NumPy. Raw source
@@ -304,13 +305,13 @@ Each page contains up to 100 candidate rows.
 Each row is one sequence candidate. Selecting a row lazily renders and
 automatically plays that sequence through VLC, with video embedded when
 present. Use **▶** to play or resume, **❚❚** to pause, and **■** to stop.
-Select **✓** to retain the sequence for the next level. The Decision column
-shows **✓** for retained sequences and **-** for unmarked sequences. There is
-no negative action: leaving a candidate unmarked excludes it from refinement. Positive
-decisions are saved to the local SQLite catalog immediately, and previously
-marked candidates remain marked when revisited. Selecting another row replaces
-the current preview. Playback and Good controls are enabled when the selected
-sequence is ready; Good is disabled again once that sequence is marked.
+The Sequence column lists the original segment numbers in playback order,
+including on later levels; **4. Details** lists their source paths and times.
+Click a Decision cell to toggle **✓** (retain) and **-** (unmarked), or select
+a row and press Space. Clicking a Decision cell does not start playback.
+Unmarked candidates are excluded from refinement. Changes are saved to the
+local SQLite catalog immediately. Selecting another row replaces the current
+preview; playback controls are enabled when it is ready.
 During rendering, the status line and progress bar show the current segment or
 assembly stage, percentage, output-media seconds processed versus estimated
 total work, and elapsed wall time. The percentage is based on encoded media
@@ -339,9 +340,16 @@ collection** closes the GUI without creating a collection or output files.
 Good-sequence decisions already recorded remain in the local SQLite catalog.
 Use **Finish as collection** to preview a terminal winner; selecting a
 collection row starts embedded playback.
-Scrollable sequence lists are provided in the final and collection previews.
-These actions lazily render or reuse low-resolution preview proxies; they do
-not create a combined final media file or output destination.
+The collection opens maximized with a five-row scrollable sequence list.
+Click a Save cell to toggle a sequence, select an existing destination folder,
+and choose **Save selected…**. Preview quality saves low-resolution proxies;
+higher quality renders from the original sources as 1080p, 30 fps H.264 MP4
+for video or 48 kHz stereo AAC M4A at 256 kbps for audio. Video audio is also
+stereo AAC. Smaller sources are enlarged and mixed aspect ratios padded. The
+higher-quality time estimate assumes 1x speed per encoding pass and excludes
+copy time; actual time can be much longer. Files use names such as
+`sequence-001.mp4`; existing files are never overwritten. On failure, already
+saved files remain in the destination and are listed in the error message.
 
 For each of the first 20 registered files, BPM detection analyzes a bounded
 onset envelope and rejects estimates with weak periodicity. The largest group

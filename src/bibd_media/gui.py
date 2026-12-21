@@ -7,10 +7,12 @@ import queue
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 from bibd_media.catalog import Catalog
+from bibd_media.collection_export import high_quality_work_seconds, save_sequence
 from bibd_media.config import load_config, nested
 from bibd_media.ffmpeg import missing_ffmpeg_tools, subprocess_creation_flags
 from bibd_media.memory import free_ram_mb, minimum_free_ram_mb_for_media_type
@@ -78,6 +80,15 @@ def _elapsed_label(seconds):
     return "{}m {:02d}s".format(elapsed // 60, elapsed % 60)
 
 
+def _maximize_window(window):
+    if sys.platform == "win32":
+        window.state("zoomed")
+    else:
+        window.geometry(
+            "{}x{}+0+0".format(window.winfo_screenwidth(), window.winfo_screenheight())
+        )
+
+
 def _wait_label(work_seconds, seconds_per_work_second):
     if work_seconds <= 0:
         return "Cached"
@@ -143,18 +154,36 @@ def _source_inventory_lines(plan_details):
     ]
 
 
+def _initial_segment_numbers(plan_details):
+    return {
+        segment["segment_id"]: str(index)
+        for index, segment in enumerate(plan_details["segments"], start=1)
+    }
+
+
+def _initial_segment_key(plan_details):
+    return "\n".join(
+        "{}: {} | start {:.6f}s | end {:.6f}s | duration {:.6f}s".format(
+            index, segment["path"], segment["start_seconds"],
+            segment["start_seconds"] + segment["duration_seconds"],
+            segment["duration_seconds"],
+        )
+        for index, segment in enumerate(plan_details["segments"], start=1)
+    )
+
+
 def _candidate_rows(catalog, design_id, plan_details):
     candidates = catalog.list_candidate_review_rows(design_id)
     descriptions = summarize_candidate_segments(catalog, candidates)
-    source_aliases = _source_numbers(plan_details)
+    segment_numbers = _initial_segment_numbers(plan_details)
     rows = []
-    for index, candidate in enumerate(candidates, start=1):
+    for candidate in candidates:
         candidate_id = candidate["candidate_id"]
         rows.append({
             "candidate_id": candidate_id,
-            "number": index,
-            "label": _sequence_label(
-                descriptions[candidate_id], source_aliases
+            "label": "; ".join(
+                segment_numbers[segment["segment_id"]]
+                for segment in descriptions[candidate_id]
             ),
             "segments": [
                 {
@@ -219,6 +248,7 @@ class MediaPlanGUI:
         self.workflow_finished = False
         self.collection_finalized = False
         self.final_candidate_id = None
+        self.initial_segment_key = ""
         self.active_candidate_id = None
         self.active_rendered = None
         self.sequence_preview_context = None
@@ -299,7 +329,7 @@ class MediaPlanGUI:
         introduction = ttk.Label(
             inputs,
             text=(
-                "Hi! Welcome to B.I.M.B.O.! The media palette tool for sonci "
+                "Hi! Welcome to B.I.M.B.O.! The media palette tool for sonic "
                 "and visual artists. B.I.M.B.O. stands for Balanced Incomplete "
                 "Media Block Oberver and is not a slur against women. "
                 "Fight the power! Enjoy!"
@@ -404,7 +434,7 @@ class MediaPlanGUI:
         self.block_size_entry.pack(side="left", padx=6)
         self.block_size_entry.bind("<Return>", self._confirm_review_parameters)
         self.build_review_button = ttk.Button(
-            parameter_controls, text="Confirm parameters", width=18,
+            parameter_controls, text="Confirm parameters",
             command=self._confirm_review_parameters, state="disabled",
         )
         self.build_review_button.pack(side="left", padx=(0, 5))
@@ -454,9 +484,17 @@ class MediaPlanGUI:
         )
         self._set_design_preview([("Design not created", "Confirm the selected segments.")])
 
-        ttk.Label(
-            review_settings, text="▶ Play / resume     ❚❚ Pause     ■ Stop     ✓ Keep"
-        ).pack(anchor="w", pady=(0, 4))
+        review_help = ttk.Label(
+            review_settings,
+            text=(
+                "▶ Play / resume     ❚❚ Pause     ■ Stop. Click a Decision "
+                "cell to keep or unmark a sequence (or select a row and press "
+                "Space); see 4. Details for the initial segment number key."
+            ),
+            justify="left",
+        )
+        review_help.pack(anchor="w", fill="x", pady=(0, 4))
+        wrap_to_width(review_help)
         controls = parameter_controls
         self.audio_review_status = ttk.Label(
             review_settings, textvariable=self.player_status_var
@@ -481,33 +519,27 @@ class MediaPlanGUI:
             style="Icon.TButton", width=3, state="disabled",
         )
         self.stop_button.pack(side="left", padx=(5, 0))
-        self.good_button = ttk.Button(
-            controls, text="✓", command=self._record_candidate_good,
-            style="Icon.TButton", width=3, state="disabled",
-        )
-        self.good_button.pack(side="left", padx=(5, 0))
-
         self.refine_button = ttk.Button(
-            controls, text="Iterate", width=6,
+            controls, text="Iterate",
             command=self._confirm_review_parameters,
             state="disabled",
         )
         self.refine_button.pack(side="left", padx=(5, 0))
         self.finish_button = ttk.Button(
             controls,
-            text="Finish / exit options", width=18,
+            text="Finish / exit options",
             command=self._show_finish_options,
             state="disabled",
         )
         self.finish_button.pack(side="left", padx=(5, 0))
         self.previous_page_button = ttk.Button(
-            controls, text="Previous", width=7,
+            controls, text="Previous",
             command=lambda: self._change_candidate_page(-1),
             state="disabled",
         )
         self.previous_page_button.pack(side="left", padx=(5, 0))
         self.next_page_button = ttk.Button(
-            controls, text="Next", width=6,
+            controls, text="Next",
             command=lambda: self._change_candidate_page(1),
             state="disabled",
         )
@@ -563,19 +595,17 @@ class MediaPlanGUI:
         table_frame.columnconfigure(0, weight=1)
         self.table = ttk.Treeview(
             table_frame,
-            columns=("number", "wait", "sequence", "result"),
+            columns=("sequence", "result", "wait"),
             show="headings",
             selectmode="browse",
             height=15,
         )
-        self.table.heading("number", text="#")
         self.table.heading("wait", text="Est. wait")
-        self.table.heading("sequence", text="Sequence (source, start–end)")
+        self.table.heading("sequence", text="Sequence (initial segment numbers)")
         self.table.heading("result", text="Decision")
-        self.table.column("number", width=40, stretch=False, anchor="center")
         self.table.column("wait", width=90, stretch=False, anchor="center")
         self.table.column("sequence", width=260, minwidth=100)
-        self.table.column("result", width=120, stretch=False)
+        self.table.column("result", width=80, stretch=False, anchor="center")
         self.table.grid(row=0, column=0, sticky="nsew")
         table_y_scroll = ttk.Scrollbar(
             table_frame, orient="vertical", command=self.table.yview
@@ -590,6 +620,8 @@ class MediaPlanGUI:
             xscrollcommand=table_x_scroll.set,
         )
         self.table.bind("<<TreeviewSelect>>", self._candidate_selected)
+        self.table.bind("<Button-1>", self._review_table_click)
+        self.table.bind("<space>", self._review_table_space)
 
     def _update_review_media_layout(self, *_args):
         panes = tuple(map(str, self.review_split.panes()))
@@ -611,6 +643,11 @@ class MediaPlanGUI:
         for heading, paragraph in sections:
             self.design_preview.insert("end", heading + "\n", "section")
             self.design_preview.insert("end", paragraph + "\n\n", "body")
+        if getattr(self, "initial_segment_key", ""):
+            self.design_preview.insert("end", "Initial segment key\n", "section")
+            self.design_preview.insert(
+                "end", self.initial_segment_key + "\n\n", "body"
+            )
         self.design_preview.configure(state="disabled")
 
     def _update_bpm_controls(self, *_args):
@@ -683,6 +720,7 @@ class MediaPlanGUI:
         self.workflow_finished = False
         self.collection_finalized = False
         self.final_candidate_id = None
+        self.initial_segment_key = ""
         self._populate_candidate_page()
         self.notebook.tab(self.review_tab, state="disabled")
         self._set_design_preview([
@@ -1322,7 +1360,8 @@ class MediaPlanGUI:
         if kind in (
             "editor_ready", "bpm_confirmation", "plan_ready",
             "refinement_ready", "refinement_complete", "candidate_ready",
-            "sequence_preview_ready", "error",
+            "sequence_preview_ready", "collection_saved",
+            "collection_export_error", "error",
         ):
             if hasattr(self, "confirm_segments_button"):
                 self.confirm_segments_button.configure(state="normal")
@@ -1333,6 +1372,9 @@ class MediaPlanGUI:
         if kind == "stage":
             self.current_stage = event["text"]
             self.status_var.set(self.current_stage)
+            context = self.sequence_preview_context
+            if context is not None and context.get("exporting"):
+                context["status_var"].set(self.current_stage)
         elif kind == "render_progress":
             completed = event["completed"]
             total = event["total"]
@@ -1365,6 +1407,9 @@ class MediaPlanGUI:
                     elapsed,
                 )
             )
+            context = self.sequence_preview_context
+            if context is not None and context.get("exporting"):
+                context["status_var"].set(self.status_var.get())
         elif kind == "editor_preview":
             try:
                 self.segment_editor.set_preview(
@@ -1514,6 +1559,7 @@ class MediaPlanGUI:
             self.candidate_rows = event["rows"]
             self.candidate_page_index = 0
             details = event["plan_details"]
+            self.initial_segment_key = _initial_segment_key(details)
             design = event["plan"]
             parameters = design["parameters"]
             source_counts = _source_inventory_lines(details)
@@ -1574,8 +1620,8 @@ class MediaPlanGUI:
             self.notebook.tab(self.review_tab, state="normal")
             self.notebook.select(self.review_tab)
             self.status_var.set(
-                "Plan saved. Select a row to render and play it; mark "
-                "Good to keep it for the next level."
+                "Plan saved. Select a sequence to play it; click its Decision "
+                "cell to keep or unmark it."
             )
             self.finish_button.configure(state="normal")
             self._update_refinement_controls()
@@ -1734,16 +1780,12 @@ class MediaPlanGUI:
             self._update_bpm_controls()
             self.active_candidate_id = event["candidate_id"]
             self.active_rendered = event["path"]
-            row = self.rows[self.active_candidate_id]
             self.player_status_var.set(
                 "Sequence ready. Starting playback automatically."
             )
             self.play_current_button.configure(state="normal")
             self.pause_button.configure(state="normal")
             self.stop_button.configure(state="normal")
-            self.good_button.configure(
-                state="disabled" if row["outcome"] == "good" else "normal"
-            )
             self._update_refinement_controls()
             self._play_current()
         elif kind == "sequence_preview_ready":
@@ -1773,6 +1815,43 @@ class MediaPlanGUI:
                 except tk.TclError:
                     self.sequence_preview_context = None
             self._update_refinement_controls()
+        elif kind in ("collection_saved", "collection_export_error"):
+            self.busy = False
+            self.progress.stop()
+            self.table.state(["!disabled"])
+            self.analyze_button.configure(state="normal")
+            self._update_bpm_controls()
+            self._update_refinement_controls()
+            paths = event["paths"]
+            context = self.sequence_preview_context
+            if context is not None:
+                context["exporting"] = False
+                context["table"].state(["!disabled"])
+                for widget in (
+                    context["destination_entry"], context["browse_button"],
+                    context["save_button"],
+                ):
+                    widget.configure(state="normal")
+                context["play_button"].configure(
+                    state="normal" if context["table"].selection() else "disabled"
+                )
+                parent = context["window"]
+            else:
+                parent = self.root
+            if kind == "collection_saved":
+                text = "Saved {} sequence(s):\n\n{}".format(len(paths), "\n".join(paths))
+                self.status_var.set("Saved {} sequence(s).".format(len(paths)))
+                if context is not None:
+                    context["status_var"].set(self.status_var.get())
+                messagebox.showinfo("Collection saved", text, parent=parent)
+            else:
+                text = "{}\n\nAlready saved ({}):\n{}".format(
+                    event["text"], len(paths), "\n".join(paths) if paths else "None"
+                )
+                self.status_var.set("Collection export failed.")
+                if context is not None:
+                    context["status_var"].set("Export failed; see error for details.")
+                messagebox.showerror("Could not save collection", text, parent=parent)
         elif kind == "error":
             self.busy = False
             self.progress.stop()
@@ -1886,8 +1965,8 @@ class MediaPlanGUI:
         ttk.Label(
             body,
             text=(
-                "No final media files or destination folders are created. "
-                "Good-sequence selections remain in the local catalog."
+                "The collection is a preview until you choose sequences and "
+                "save them. Good-sequence selections remain in the local catalog."
             ),
             wraplength=420,
             justify="left",
@@ -1921,16 +2000,18 @@ class MediaPlanGUI:
         try:
             catalog = Catalog(self.database)
             plan_details = catalog.get_beat_grid_plan(self.plan_id)
+            candidates = [self.candidates[candidate_id] for candidate_id in winner_ids]
+            descriptions = summarize_candidate_segments(catalog, candidates)
+            numbers = _initial_segment_numbers(plan_details)
             self.completed_collection = [
                 {
-                    "candidate_id": candidate_id,
-                    "label": _candidate_label(
-                        catalog,
-                        self.candidates[candidate_id],
-                        plan_details,
+                    "candidate_id": candidate["candidate_id"],
+                    "label": " - ".join(
+                        numbers[segment["segment_id"]]
+                        for segment in descriptions[candidate["candidate_id"]]
                     ),
                 }
-                for candidate_id in winner_ids
+                for candidate in candidates
             ]
         except (KeyError, ValueError, sqlite3.Error) as error:
             messagebox.showerror(
@@ -1941,11 +2022,12 @@ class MediaPlanGUI:
             return
         dialog.destroy()
         self._open_sequence_preview(
-            "Good sequence collection — preview only",
+            "Good sequence collection",
             (
-                "{} distinct good sequence(s). Select a row to render and "
-                "play its low-resolution preview. No final media files or "
-                "destination folders are created."
+                "{} distinct good sequence(s). Select a row to play its "
+                "preview; click Save to toggle a sequence for export. "
+                "Low RAM may make rendering slow, fail, or freeze the computer. "
+                "Segment numbers are explained in 4. Details."
             ).format(len(self.completed_collection)),
             self.completed_collection,
         )
@@ -1953,7 +2035,7 @@ class MediaPlanGUI:
         self.collection_finalized = True
         self._update_refinement_controls()
         self.status_var.set(
-            "Finished as an in-memory collection; no output files were created."
+            "Collection ready. Choose sequences and a folder to save."
         )
 
     def _open_sequence_preview(self, title, description, items):
@@ -1980,32 +2062,33 @@ class MediaPlanGUI:
         collection_window.geometry("900x680")
         collection_window.minsize(700, 500)
         collection_window.transient(self.root)
+        _maximize_window(collection_window)
         ttk.Label(
             collection_window, text=title, font=("Segoe UI", 11, "bold"),
             padding=(10, 8, 10, 0),
         ).pack(fill="x")
-        ttk.Label(
+        description_label = ttk.Label(
             collection_window,
             text=description,
-            wraplength=860,
             padding=10,
-        ).pack(fill="x")
-        collection_frame = ttk.Frame(collection_window)
-        collection_frame.pack(
-            fill="both", expand=True, padx=10, pady=(0, 8)
+            justify="left",
         )
+        description_label.pack(fill="x")
+        wrap_to_width(description_label)
+        collection_frame = ttk.Frame(collection_window)
+        collection_frame.pack(fill="x", padx=10, pady=(0, 8))
         collection_frame.rowconfigure(0, weight=1)
         collection_frame.columnconfigure(0, weight=1)
         collection_table = ttk.Treeview(
             collection_frame,
-            columns=("number", "sequence"),
+            columns=("sequence", "save"),
             show="headings",
-            height=14,
+            height=5,
         )
-        collection_table.heading("number", text="#")
         collection_table.heading("sequence", text="Good sequence")
-        collection_table.column("number", width=48, stretch=False)
+        collection_table.heading("save", text="Save")
         collection_table.column("sequence", width=630)
+        collection_table.column("save", width=80, stretch=False, anchor="center")
         collection_table.grid(row=0, column=0, sticky="nsew")
         collection_scroll = ttk.Scrollbar(
             collection_frame, orient="vertical",
@@ -2021,13 +2104,27 @@ class MediaPlanGUI:
         collection_table.configure(
             xscrollcommand=collection_horizontal_scroll.set
         )
-        for index, item in enumerate(items, start=1):
+        for item in items:
             collection_table.insert(
                 "",
                 "end",
                 iid=item["candidate_id"],
-                values=(index, item["label"]),
+                values=(item["label"], "-"),
             )
+        destination_controls = ttk.Frame(collection_window, padding=(10, 0, 10, 8))
+        destination_controls.pack(fill="x")
+        destination_var = tk.StringVar()
+        ttk.Label(destination_controls, text="Destination folder").pack(side="left")
+        destination_entry = ttk.Entry(destination_controls, textvariable=destination_var)
+        destination_entry.pack(side="left", fill="x", expand=True, padx=6)
+        browse_button = ttk.Button(
+            destination_controls, text="Browse…", command=self._browse_collection_destination,
+        )
+        browse_button.pack(side="left")
+        save_button = ttk.Button(
+            destination_controls, text="Save selected…", command=self._choose_collection_quality,
+        )
+        save_button.pack(side="left", padx=(6, 0))
         player = ttk.LabelFrame(
             collection_window, text="Sequence playback", padding=8
         )
@@ -2080,7 +2177,15 @@ class MediaPlanGUI:
             "items": {
                 item["candidate_id"]: item for item in items
             },
+            "selected_for_save": set(),
+            "destination_var": destination_var,
+            "destination_entry": destination_entry,
+            "browse_button": browse_button,
+            "save_button": save_button,
+            "exporting": False,
         }
+        collection_table.bind("<Button-1>", self._collection_table_click)
+        collection_table.bind("<space>", self._collection_table_space)
         collection_table.bind(
             "<<TreeviewSelect>>",
             lambda _event: self._sequence_preview_selection_changed(),
@@ -2092,6 +2197,182 @@ class MediaPlanGUI:
             "WM_DELETE_WINDOW",
             lambda: self._close_sequence_preview(collection_window),
         )
+
+    def _collection_table_click(self, event):
+        context = self.sequence_preview_context
+        if context is None:
+            return
+        table = context["table"]
+        if (
+            table.identify_region(event.x, event.y) == "cell"
+            and table.identify_column(event.x) == "#2"
+        ):
+            candidate_id = table.identify_row(event.y)
+            if candidate_id:
+                self._toggle_collection_save(candidate_id)
+            return "break"
+
+    def _collection_table_space(self, _event):
+        context = self.sequence_preview_context
+        if context is not None:
+            candidate_id = context["table"].focus()
+            if candidate_id:
+                self._toggle_collection_save(candidate_id)
+        return "break"
+
+    def _toggle_collection_save(self, candidate_id):
+        context = self.sequence_preview_context
+        if context is None or self.busy or candidate_id not in context["items"]:
+            return
+        selected = context["selected_for_save"]
+        if candidate_id in selected:
+            selected.remove(candidate_id)
+        else:
+            selected.add(candidate_id)
+        context["table"].set(candidate_id, "save", "✓" if candidate_id in selected else "-")
+
+    def _browse_collection_destination(self):
+        context = self.sequence_preview_context
+        if context is None or self.busy:
+            return
+        selected = filedialog.askdirectory(
+            parent=context["window"], title=APP_TITLE,
+            initialdir=context["destination_var"].get() or str(PROJECT_ROOT),
+        )
+        if selected:
+            context["destination_var"].set(selected)
+
+    def _choose_collection_quality(self):
+        context = self.sequence_preview_context
+        if context is None or self.busy:
+            return
+        selected = context["selected_for_save"]
+        if not selected:
+            messagebox.showinfo(
+                "No sequences selected",
+                "Click the Save cell for each sequence you want to save.",
+                parent=context["window"],
+            )
+            return
+        raw_destination = context["destination_var"].get().strip()
+        destination = Path(raw_destination).expanduser() if raw_destination else None
+        if destination is None or not destination.is_dir():
+            messagebox.showerror(
+                "Choose a destination",
+                "Select an existing destination folder.",
+                parent=context["window"],
+            )
+            return
+        destination = destination.resolve()
+        suffix = ".mp4" if self.media_type_var.get() == "video" else ".m4a"
+        exports = [
+            (self.candidates[candidate_id], destination / ("sequence-{:03d}{}".format(index, suffix)))
+            for index, candidate_id in enumerate(context["candidate_ids"], start=1)
+            if candidate_id in selected
+        ]
+        existing = [str(path) for _candidate, path in exports if path.exists()]
+        if existing:
+            messagebox.showerror(
+                "Files already exist",
+                "Choose another folder or move these files; they will not be overwritten:\n\n"
+                + "\n".join(existing),
+                parent=context["window"],
+            )
+            return
+        try:
+            work = high_quality_work_seconds(
+                Catalog(self.database), [candidate for candidate, _path in exports]
+            )
+        except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as error:
+            messagebox.showerror("Could not estimate export", str(error), parent=context["window"])
+            return
+        dialog = tk.Toplevel(context["window"])
+        dialog.title(APP_TITLE)
+        dialog.configure(background=BACKGROUND)
+        dialog.transient(context["window"])
+        body = ttk.Frame(dialog, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(
+            body,
+            text=(
+                "Choose how to save {} sequence(s).\n\n"
+                "Preview quality reuses or renders low-resolution proxies.\n\n"
+                "Higher quality renders from the original sources: 1080p H.264 "
+                "at 30 fps for video; stereo 48 kHz AAC at 256 kbps for audio. "
+                "Lower-resolution sources cannot gain detail.\n\n"
+                "Higher-quality estimate: about {} of rendering, plus unknown "
+                "copy time. This is uncalibrated and assumes 1x speed for each "
+                "encoding pass; actual time may be much longer."
+            ).format(len(exports), _elapsed_label(work)),
+            wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(0, 12))
+        actions = ttk.Frame(body)
+        actions.pack(fill="x")
+        for label, high_quality in (
+            ("Save previews", False), ("Render higher quality", True)
+        ):
+            ttk.Button(
+                actions, text=label,
+                command=lambda quality=high_quality: self._start_collection_export(
+                    dialog, exports, quality
+                ),
+            ).pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
+        dialog.grab_set()
+
+    def _start_collection_export(self, dialog, exports, high_quality):
+        context = self.sequence_preview_context
+        if context is None or self.busy:
+            return
+        self._start_worker(
+            self._export_collection, exports, high_quality,
+            self.plan_id, self.media_type_var.get(),
+        )
+        if self.busy:
+            context["exporting"] = True
+            context["table"].state(["disabled"])
+            for widget in (
+                context["destination_entry"], context["browse_button"],
+                context["save_button"], context["play_button"],
+            ):
+                widget.configure(state="disabled")
+            context["status_var"].set("Saving selected sequences...")
+            dialog.destroy()
+
+    def _export_collection(self, exports, high_quality, plan_id, media_type):
+        saved = []
+        minimum_disk = nested(self.config, "render", "minimum_free_disk_gb", default=10)
+
+        def save_all(renderer):
+            for index, (candidate, destination) in enumerate(exports, start=1):
+                self._emit({
+                    "kind": "stage",
+                    "text": "Saving sequence {} of {}".format(index, len(exports)),
+                })
+                save_sequence(renderer, candidate, destination, minimum_disk)
+                saved.append(str(destination))
+
+        try:
+            if high_quality:
+                with tempfile.TemporaryDirectory(
+                    prefix=".bimbo-export-", dir=exports[0][1].parent
+                ) as scratch:
+                    renderer = VirtualSegmentRenderer(
+                        Catalog(self.database), scratch, media_type,
+                        width=1920, height=1080, frame_rate=30,
+                        threads=nested(self.config, "render", "ffmpeg_threads", default=2),
+                        minimum_free_ram_mb=0, minimum_free_disk_gb=minimum_disk,
+                        progress_callback=self._renderer_progress, high_quality=True,
+                    )
+                    save_all(renderer)
+            else:
+                save_all(self._renderer(plan_id, media_type))
+            self._emit({"kind": "collection_saved", "paths": saved})
+        except (
+            OSError, RuntimeError, ValueError, KeyError, sqlite3.Error,
+            subprocess.SubprocessError,
+        ) as error:
+            self._emit({"kind": "collection_export_error", "text": str(error), "paths": saved})
 
     def _sequence_preview_selection_changed(self):
         context = self.sequence_preview_context
@@ -2127,12 +2408,6 @@ class MediaPlanGUI:
                 "The selected sequence is missing from the review catalog.",
                 parent=context["window"],
             )
-            return
-        if not self._confirm_low_memory_render(
-            candidate_id, candidate["ordered_clip_ids"], self.plan_id,
-            self.media_type_var.get(), context["window"],
-        ):
-            context["status_var"].set("Rendering cancelled or resource check failed.")
             return
         context["status_var"].set(
             "Rendering the selected sequence preview..."
@@ -2214,10 +2489,9 @@ class MediaPlanGUI:
                 "end",
                 iid=row["candidate_id"],
                 values=(
-                    row["number"],
-                    "Estimating...",
                     row["label"],
                     result_label,
+                    "Estimating...",
                 ),
             )
         total = len(self.candidate_rows)
@@ -2477,39 +2751,65 @@ class MediaPlanGUI:
     def _close_sequence_preview(self, window):
         context = self.sequence_preview_context
         if context is not None and context["window"] is window:
+            if context.get("exporting"):
+                messagebox.showinfo(
+                    "Saving in progress", "Wait for the export to finish.",
+                    parent=window,
+                )
+                return
             if self.vlc_surface is context["surface"]:
                 self._release_vlc_player()
             self.sequence_preview_context = None
         window.destroy()
+        if context is not None and context["window"] is window and self.collection_finalized:
+            self.collection_finalized = False
+            self._update_refinement_controls()
 
-    def _record_candidate_good(self):
-        if self.active_candidate_id is None:
+    def _review_table_click(self, event):
+        if (
+            self.table.identify_region(event.x, event.y) == "cell"
+            and self.table.identify_column(event.x) == "#2"
+        ):
+            candidate_id = self.table.identify_row(event.y)
+            if candidate_id:
+                self._toggle_candidate_good(candidate_id)
+            return "break"
+
+    def _review_table_space(self, _event):
+        candidate_id = self.table.focus()
+        if candidate_id:
+            self._toggle_candidate_good(candidate_id)
+        return "break"
+
+    def _toggle_candidate_good(self, candidate_id):
+        if (
+            self.busy or self.closing or self.workflow_finished
+            or self.collection_finalized or candidate_id not in self.rows
+        ):
             return
         try:
-            Catalog(self.database).record_candidate_good(
-                self.active_candidate_id
-            )
-            row = self.rows[self.active_candidate_id]
-            row["outcome"] = "good"
-            values = list(self.table.item(
-                self.active_candidate_id, "values"
-            ))
-            values[3] = "✓"
-            self.table.item(self.active_candidate_id, values=values)
-            self.good_button.configure(state="disabled")
+            row = self.rows[candidate_id]
+            catalog = Catalog(self.database)
+            if row["outcome"] == "good":
+                catalog.clear_candidate_good(candidate_id)
+                row["outcome"] = None
+            else:
+                catalog.record_candidate_good(candidate_id)
+                row["outcome"] = "good"
+            self.table.set(candidate_id, "result", "✓" if row["outcome"] else "-")
             self.status_var.set(
-                "Marked good. Unmarked sequences are excluded from refinement."
+                "Decision updated. Unmarked sequences are excluded from refinement."
             )
             self._update_refinement_controls()
         except (KeyError, ValueError, sqlite3.Error) as error:
-            messagebox.showerror("Could not mark sequence good", str(error))
+            messagebox.showerror("Could not update decision", str(error))
 
     def _clear_candidate_preview(self):
         self._release_vlc_player()
         self.active_candidate_id = None
         self.active_rendered = None
         for button in (
-            self.play_current_button, self.good_button,
+            self.play_current_button,
             self.pause_button, self.stop_button,
         ):
             button.configure(state="disabled")
@@ -2573,12 +2873,7 @@ def main():
         )
     root = tk.Tk()
     MediaPlanGUI(root)
-    if sys.platform == "win32":
-        root.state("zoomed")
-    else:
-        root.geometry(
-            "{}x{}+0+0".format(root.winfo_screenwidth(), root.winfo_screenheight())
-        )
+    _maximize_window(root)
     root.mainloop()
 
 

@@ -130,8 +130,16 @@ def test_candidate_review_rows_persist_good_only_and_default_to_excluded(
 
     assert after[selected_id]["outcome"] == "good"
     assert after[unmarked_id]["outcome"] is None
+    catalog.clear_candidate_good(selected_id)
+    assert {
+        row["candidate_id"]: row["outcome"]
+        for row in catalog.list_candidate_review_rows(design_id)
+    }[selected_id] is None
+    catalog.clear_candidate_good(selected_id)
     with pytest.raises(KeyError, match="unknown candidate id"):
         catalog.record_candidate_good("missing-candidate")
+    with pytest.raises(KeyError, match="unknown candidate id"):
+        catalog.clear_candidate_good("missing-candidate")
 
 
 def test_catalog_comparison_session_can_resume_and_prevents_double_record(
