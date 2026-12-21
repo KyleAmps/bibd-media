@@ -19,6 +19,14 @@ def test_render_guard_refuses_low_disk(tmp_path, monkeypatch):
         memory.assert_render_resources(tmp_path)
 
 
+def test_disk_guard_remains_active_when_ram_floor_is_disabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(memory, "free_ram_mb", lambda: 994)
+    monkeypatch.setattr(memory, "free_disk_gb", lambda _: 5)
+
+    with pytest.raises(memory.ResourceGuardError, match="free disk"):
+        memory.assert_render_resources(tmp_path, minimum_ram_mb=0)
+
+
 def test_audio_safety_margin_can_be_lower_than_video_margin(
     tmp_path, monkeypatch,
 ):

@@ -41,6 +41,7 @@ class VirtualSegmentRenderer:
         )
         self.minimum_free_disk_gb = minimum_free_disk_gb
         self.progress_callback = progress_callback
+        self.last_work_seconds = 0.0
         self.candidate_renderer = LazyProxyRenderer(
             self.candidate_dir,
             media_type,
@@ -101,7 +102,17 @@ class VirtualSegmentRenderer:
             progress_callback=progress_callback,
         )
 
-    def _start_progress(self, candidates):
+    def candidate_work_seconds(self, candidate_id, ordered_segment_ids):
+        return self._work_seconds(((candidate_id, ordered_segment_ids),))
+
+    def candidate_work_seconds_from_segments(self, candidate_id, segments):
+        segment_records = {segment["segment_id"]: segment for segment in segments}
+        candidate_duration = sum(segment["duration_seconds"] for segment in segments)
+        return self._remaining_work_seconds(
+            segment_records, {candidate_id: candidate_duration}
+        )
+
+    def _work_seconds(self, candidates):
         segment_records = {}
         candidate_durations = {}
         for candidate_id, ordered_segment_ids in candidates:
@@ -123,7 +134,10 @@ class VirtualSegmentRenderer:
                 sum(segment["duration_seconds"] for segment in segments),
             )
 
-        self._progress_total = sum(
+        return self._remaining_work_seconds(segment_records, candidate_durations)
+
+    def _remaining_work_seconds(self, segment_records, candidate_durations):
+        total = sum(
             segment["duration_seconds"]
             for segment_id, segment in segment_records.items()
             if not (
@@ -134,7 +148,12 @@ class VirtualSegmentRenderer:
         for candidate_id, duration in candidate_durations.items():
             path = self._candidate_path(candidate_id)
             if not (path.is_file() and path.stat().st_size):
-                self._progress_total += duration
+                total += duration
+        return total
+
+    def _start_progress(self, candidates):
+        self._progress_total = self._work_seconds(candidates)
+        self.last_work_seconds = self._progress_total
         self._progress_completed = 0.0
         self._report_progress("Preparing render", 0.0)
 

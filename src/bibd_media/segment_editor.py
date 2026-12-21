@@ -3,7 +3,10 @@
 import math
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import ttk
+
+from bibd_media import dialogs as messagebox
+from bibd_media.visual_theme import BACKGROUND, wrap_to_width
 
 
 class SegmentEditor(ttk.Frame):
@@ -40,10 +43,12 @@ class SegmentEditor(ttk.Frame):
         ttk.Button(
             controls, text="Remove selected segment", command=self.remove_selected
         ).pack(side="left", padx=8)
-        ttk.Label(
+        instructions = ttk.Label(
             self, text="Click a timeline to add a segment. Drag its start or "
             "end marker to adjust it; click a segment to select it.",
-        ).pack(anchor="w", pady=5)
+        )
+        instructions.pack(anchor="w", fill="x", pady=5)
+        wrap_to_width(instructions)
         playback = ttk.Frame(self)
         playback.pack(fill="x", pady=(0, 5))
         self.play_button = ttk.Button(
@@ -57,12 +62,12 @@ class SegmentEditor(ttk.Frame):
         )
         self.stop_button.pack(side="left", padx=5)
         self.playback_status = tk.StringVar(value="Select a segment to hear it.")
-        ttk.Label(playback, textvariable=self.playback_status).pack(
-            side="left", padx=5
-        )
+        playback_note = ttk.Label(playback, textvariable=self.playback_status)
+        playback_note.pack(side="left", fill="x", expand=True, padx=5)
+        wrap_to_width(playback_note)
         outer = ttk.Frame(self)
         outer.pack(fill="both", expand=True)
-        self.scroll = tk.Canvas(outer, highlightthickness=0)
+        self.scroll = tk.Canvas(outer, background=BACKGROUND, highlightthickness=0)
         bar = ttk.Scrollbar(outer, orient="vertical", command=self.scroll.yview)
         self.scroll.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
@@ -346,12 +351,22 @@ class SegmentEditor(ttk.Frame):
             canvas.create_rectangle(start, 5, end, 76, outline=color, width=2)
             canvas.create_line(start, 5, start, 76, fill=color, width=3)
             canvas.create_line(end, 5, end, 76, fill=color, width=3)
-            canvas.create_text(
+            label = canvas.create_text(
                 (start + end) / 2, 12, fill=color,
                 text="{:.2f}-{:.2f}s".format(
                     window["start_seconds"], window["end_seconds"]
                 ),
             )
+            left, top, right, bottom = canvas.bbox(label)
+            shift = max(0, -left) - max(0, right - int(canvas["width"]))
+            if shift:
+                canvas.move(label, shift, 0)
+                left, top, right, bottom = canvas.bbox(label)
+            backdrop = canvas.create_rectangle(
+                left - 2, top, right + 2, bottom,
+                fill="#20252b", outline="",
+            )
+            canvas.tag_lower(backdrop, label)
         if self.selected is not None and self.selected[0] == media_id:
             window = self.selections[media_id][self.selected[1]]
             duration = window["end_seconds"] - window["start_seconds"]

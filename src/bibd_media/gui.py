@@ -13,7 +13,7 @@ import time
 from bibd_media.catalog import Catalog
 from bibd_media.config import load_config, nested
 from bibd_media.ffmpeg import missing_ffmpeg_tools, subprocess_creation_flags
-from bibd_media.memory import minimum_free_ram_mb_for_media_type
+from bibd_media.memory import free_ram_mb, minimum_free_ram_mb_for_media_type
 from bibd_media.media_preview import audio_waveform, video_thumbnails
 from bibd_media.planning import (
     create_selected_segment_design,
@@ -29,8 +29,13 @@ from bibd_media.virtual_render import VirtualSegmentRenderer
 
 try:
     import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+    from tkinter import filedialog, ttk
+    from bibd_media import dialogs as messagebox
+    from bibd_media.dialogs import APP_TITLE
     from bibd_media.segment_editor import SegmentEditor
+    from bibd_media.visual_theme import (
+        BACKGROUND, FIELD, GOLD, TEXT, apply_theme, header_art, wrap_to_width,
+    )
 except ImportError:
     tk = None
     filedialog = None
@@ -71,6 +76,21 @@ def _segment_time_label(seconds):
 def _elapsed_label(seconds):
     elapsed = max(0, int(seconds))
     return "{}m {:02d}s".format(elapsed // 60, elapsed % 60)
+
+
+def _wait_label(work_seconds, seconds_per_work_second):
+    if work_seconds <= 0:
+        return "Cached"
+    uncalibrated = seconds_per_work_second is None
+    rate = 1.0 if uncalibrated else seconds_per_work_second
+    seconds = max(1, math.ceil(work_seconds * rate))
+    if seconds >= 3600:
+        value = "{}h{:02d}m".format(seconds // 3600, (seconds % 3600) // 60)
+    elif seconds >= 60:
+        value = "{}m{:02d}s".format(seconds // 60, seconds % 60)
+    else:
+        value = "{}s".format(seconds)
+    return "~{}{}".format(value, "*" if uncalibrated else "")
 
 
 def _candidate_page(rows, page_index, page_size=CANDIDATE_PAGE_SIZE):
@@ -136,6 +156,13 @@ def _candidate_rows(catalog, design_id, plan_details):
             "label": _sequence_label(
                 descriptions[candidate_id], source_aliases
             ),
+            "segments": [
+                {
+                    "segment_id": segment["segment_id"],
+                    "duration_seconds": segment["duration_seconds"],
+                }
+                for segment in descriptions[candidate_id]
+            ],
             "outcome": candidate["outcome"],
         })
     return candidates, rows
@@ -170,6 +197,8 @@ class MediaPlanGUI:
         self.operation_started_at = None
         self.current_stage = ""
         self.current_progress_detail = ""
+        self.render_seconds_per_work_second = {}
+        self.estimate_generation = 0
         self.pending_sources = None
         self.pending_detection = None
         self.pending_reaper = None
@@ -186,8 +215,6 @@ class MediaPlanGUI:
         self.candidate_rows = []
         self.candidate_page_index = 0
         self.level = 1
-        self.level_parent_design_id = None
-        self.level_parent_ids = []
         self.terminal_level = False
         self.workflow_finished = False
         self.collection_finalized = False
@@ -199,6 +226,8 @@ class MediaPlanGUI:
         self.vlc_instance = None
         self.vlc_player = None
         self.vlc_surface = None
+        self.vlc_video_output = None
+        self.review_playback_paused = False
 
         self.path_var = tk.StringVar()
         self.media_type_var = tk.StringVar(value="auto")
@@ -220,45 +249,65 @@ class MediaPlanGUI:
         self.path_var.trace_add("write", self._update_bpm_controls)
         self.bpm_var.trace_add("write", self._update_bpm_controls)
         self.block_size_var.trace_add("write", self._update_design_controls)
+        self.media_type_var.trace_add("write", self._update_review_media_layout)
         self._update_bpm_controls()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(150, self._poll_events)
 
     def _build_window(self):
-        self.root.title(
-            "Balanced Incomplete Media Block Observer (B.I.M.B.O.)"
-        )
+        self.root.title(APP_TITLE)
         self.root.geometry("1060x760")
         self.root.minsize(820, 620)
+        apply_theme(self.root)
         main = ttk.Frame(self.root, padding=14)
         main.pack(fill="both", expand=True)
 
+        header = ttk.Frame(main)
+        header.pack(fill="x", pady=(0, 7))
+        header_art(header).pack(side="right")
+        heading = ttk.Frame(header)
+        heading.pack(side="left", fill="both", expand=True)
         ttk.Label(
-            main, text="Beat-grid BIBD planner",
+            heading, text=APP_TITLE, style="Heading.TLabel",
             font=("Segoe UI", 18, "bold"),
         ).pack(anchor="w")
         ttk.Label(
-            main,
+            heading,
             text=(
                 "Plan the design, preview each sequence, mark good ones, "
                 "then refine by joining the retained sequences."
             ),
-            wraplength=1000,
-        ).pack(anchor="w", pady=(3, 7))
+            style="Subheading.TLabel", wraplength=490,
+        ).pack(anchor="w", pady=(3, 0))
 
         self.notebook = ttk.Notebook(main)
         self.plan_tab = ttk.Frame(self.notebook, padding=6)
         self.edit_tab = ttk.Frame(self.notebook, padding=6)
         self.review_tab = ttk.Frame(self.notebook, padding=6)
+        self.details_tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(self.plan_tab, text="1. Plan")
         self.notebook.add(self.edit_tab, text="2. Edit")
         self.notebook.add(self.review_tab, text="3. Review")
+        self.notebook.add(self.details_tab, text="4. Details")
         self.notebook.tab(self.edit_tab, state="disabled")
         self.notebook.tab(self.review_tab, state="disabled")
         self.notebook.pack(fill="both", expand=True)
 
         inputs = ttk.Frame(self.plan_tab)
         inputs.pack(fill="x")
+
+        introduction = ttk.Label(
+            inputs,
+            text=(
+                "Hi! Welcome to B.I.M.B.O.! The media palette tool for sonci "
+                "and visual artists. B.I.M.B.O. stands for Balanced Incomplete "
+                "Media Block Oberver and is not a slur against women. "
+                "Fight the power! Enjoy!"
+            ),
+            justify="left",
+        )
+        introduction.pack(fill="x", pady=(0, 8))
+        wrap_to_width(introduction)
 
         source = ttk.LabelFrame(inputs, text="Project sources", padding=8)
         source.pack(fill="x")
@@ -305,64 +354,85 @@ class MediaPlanGUI:
         )
         self.reaper_marker_entry.bind("<<ComboboxSelected>>", self._select_reaper_marker)
 
-        ttk.Label(
+        bpm_disclaimer = ttk.Label(
+            inputs,
+            text=(
+                "BPM detection is under construction and is not typically "
+                "accurate. Verify the result or enter a BPM manually."
+            ),
+        )
+        bpm_disclaimer.pack(anchor="w", fill="x", pady=(6, 0))
+        wrap_to_width(bpm_disclaimer)
+        bpm_note = ttk.Label(
             inputs, textvariable=self.bpm_note_var, wraplength=1000
-        ).pack(anchor="w", pady=(6, 0))
+        )
+        bpm_note.pack(anchor="w", fill="x", pady=(6, 0))
+        wrap_to_width(bpm_note)
         self.status_label = ttk.Label(
             main, textvariable=self.status_var, wraplength=1000
         )
-        self.status_label.pack(anchor="w", pady=(5, 2))
+        self.status_label.pack(anchor="w", fill="x", pady=(5, 2))
+        wrap_to_width(self.status_label)
         self.progress = ttk.Progressbar(
             main, mode="indeterminate", maximum=100
         )
         self.progress.pack(fill="x", pady=(0, 7))
 
+        self.confirm_segments_button = ttk.Button(
+            self.edit_tab, text="Confirm selected segments",
+            command=self._confirm_segments,
+        )
+        self.confirm_segments_button.pack(anchor="e", pady=(0, 5))
         self.segment_editor = SegmentEditor(
             self.edit_tab, on_changed=self._segments_changed,
             on_preview=self._preview_editor_segment,
         )
         self.segment_editor.pack(fill="both", expand=True)
         self.notebook.bind("<<NotebookTabChanged>>", self._tab_changed, add="+")
-        self.confirm_segments_button = ttk.Button(
-            self.edit_tab, text="Confirm selected segments",
-            command=self._confirm_segments,
-        )
-        self.confirm_segments_button.pack(anchor="e", pady=(5, 0))
 
         review_settings = ttk.LabelFrame(
-            self.review_tab, text="BIBD parameters", padding=6
+            self.review_tab, text="Parameters, playback and review", padding=6
         )
         review_settings.pack(fill="x", pady=(0, 5))
         self.review_parameters_var = tk.StringVar(value="No segments selected.")
         parameter_controls = ttk.Frame(review_settings)
         parameter_controls.pack(fill="x")
-        ttk.Label(parameter_controls, text="Block size k (2–5)").pack(side="left")
+        ttk.Label(parameter_controls, text="k (2–5)").pack(side="left")
         self.block_size_entry = ttk.Entry(
             parameter_controls, textvariable=self.block_size_var, width=4
         )
         self.block_size_entry.pack(side="left", padx=6)
         self.block_size_entry.bind("<Return>", self._confirm_review_parameters)
         self.build_review_button = ttk.Button(
-            parameter_controls, text="Confirm parameters and build table",
+            parameter_controls, text="Confirm parameters", width=18,
             command=self._confirm_review_parameters, state="disabled",
         )
-        self.build_review_button.pack(side="right")
+        self.build_review_button.pack(side="left", padx=(0, 5))
         ttk.Label(
             review_settings, textvariable=self.review_parameters_var,
             wraplength=650,
         ).pack(anchor="w", fill="x", pady=(4, 0))
 
-        preview_body = ttk.Frame(self.review_tab)
-        preview_body.pack(fill="x")
+        ttk.Label(
+            self.details_tab,
+            text="Plan and design details",
+            font=("Segoe UI", 13, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+        preview_body = ttk.Frame(self.details_tab)
+        preview_body.pack(fill="both", expand=True)
         preview_body.rowconfigure(0, weight=1)
         preview_body.columnconfigure(0, weight=1)
         self.design_preview = tk.Text(
             preview_body,
             wrap="word",
-            height=4,
+            height=12,
             state="disabled",
             padx=8,
             pady=8,
+            background=FIELD,
+            foreground=TEXT,
+            insertbackground=TEXT,
+            highlightbackground=BACKGROUND,
         )
         self.design_preview.grid(row=0, column=0, sticky="nsew")
         preview_scrollbar = ttk.Scrollbar(
@@ -375,7 +445,7 @@ class MediaPlanGUI:
         self.design_preview.tag_configure(
             "section",
             font=("Segoe UI", 10, "bold"),
-            foreground="#1f4e79",
+            foreground=GOLD,
             spacing1=8,
             spacing3=3,
         )
@@ -384,60 +454,68 @@ class MediaPlanGUI:
         )
         self._set_design_preview([("Design not created", "Confirm the selected segments.")])
 
-        footer = ttk.LabelFrame(
-            self.review_tab, text="Playback and review", padding=6
+        ttk.Label(
+            review_settings, text="▶ Play / resume     ❚❚ Pause     ■ Stop     ✓ Keep"
+        ).pack(anchor="w", pady=(0, 4))
+        controls = parameter_controls
+        self.audio_review_status = ttk.Label(
+            review_settings, textvariable=self.player_status_var
         )
-        footer.pack(side="bottom", fill="x", pady=(5, 0))
-        controls = ttk.Frame(footer)
-        controls.pack(fill="x")
+        wrap_to_width(self.audio_review_status)
+        self.review_controls = controls
+        ttk.Style(self.root).configure(
+            "Icon.TButton", font=("Segoe UI Symbol", 12), padding=(5, 3)
+        )
         self.play_current_button = ttk.Button(
-            controls, text="Play current media", command=self._play_current,
-            state="disabled",
+            controls, text="▶", command=self._play_current,
+            style="Icon.TButton", width=3, state="disabled",
         )
         self.play_current_button.pack(side="left")
         self.pause_button = ttk.Button(
-            controls, text="Pause / resume",
-            command=self._pause_playback, state="disabled",
+            controls, text="❚❚", command=self._pause_playback,
+            style="Icon.TButton", width=3, state="disabled",
         )
         self.pause_button.pack(side="left", padx=(5, 0))
         self.stop_button = ttk.Button(
-            controls, text="Stop",
-            command=self._stop_playback, state="disabled",
+            controls, text="■", command=self._stop_playback,
+            style="Icon.TButton", width=3, state="disabled",
         )
         self.stop_button.pack(side="left", padx=(5, 0))
         self.good_button = ttk.Button(
-            controls, text="Good",
-            command=self._record_candidate_good, state="disabled",
+            controls, text="✓", command=self._record_candidate_good,
+            style="Icon.TButton", width=3, state="disabled",
         )
         self.good_button.pack(side="left", padx=(5, 0))
 
-        review_actions = ttk.Frame(footer)
-        review_actions.pack(fill="x", pady=(5, 0))
         self.refine_button = ttk.Button(
-            review_actions,
-            text="Build next level from good sequences",
-            command=self._refine_from_good,
+            controls, text="Iterate", width=6,
+            command=self._confirm_review_parameters,
             state="disabled",
         )
-        self.refine_button.pack(side="left")
+        self.refine_button.pack(side="left", padx=(5, 0))
         self.finish_button = ttk.Button(
-            review_actions,
-            text="Finish / exit options",
+            controls,
+            text="Finish / exit options", width=18,
             command=self._show_finish_options,
             state="disabled",
         )
         self.finish_button.pack(side="left", padx=(5, 0))
-        self.play_final_button = ttk.Button(
-            review_actions,
-            text="Play final sequence",
-            command=self._preview_final_sequence,
+        self.previous_page_button = ttk.Button(
+            controls, text="Previous", width=7,
+            command=lambda: self._change_candidate_page(-1),
             state="disabled",
         )
-        self.play_final_button.pack(side="left", padx=(5, 0))
+        self.previous_page_button.pack(side="left", padx=(5, 0))
+        self.next_page_button = ttk.Button(
+            controls, text="Next", width=6,
+            command=lambda: self._change_candidate_page(1),
+            state="disabled",
+        )
+        self.next_page_button.pack(side="left", padx=(5, 0))
 
         self.review_split = tk.PanedWindow(
             self.review_tab, orient="horizontal", sashwidth=7,
-            sashrelief="raised",
+            sashrelief="raised", background=BACKGROUND,
         )
         self.review_split.pack(fill="both", expand=True)
         reviews = ttk.LabelFrame(
@@ -446,28 +524,24 @@ class MediaPlanGUI:
         player = ttk.LabelFrame(
             self.review_split, text="In-window media preview", padding=8
         )
+        self.review_player_pane = player
         self.review_split.add(reviews, minsize=250)
         self.review_split.add(player, minsize=250)
         pager = ttk.Frame(reviews)
         pager.pack(fill="x", pady=(0, 5))
-        page_buttons = ttk.Frame(pager)
-        page_buttons.pack(fill="x")
-        self.previous_page_button = ttk.Button(
-            page_buttons,
-            text="Previous",
-            command=lambda: self._change_candidate_page(-1),
-            state="disabled",
-        )
-        self.previous_page_button.pack(side="left")
-        self.next_page_button = ttk.Button(
-            page_buttons,
-            text="Next",
-            command=lambda: self._change_candidate_page(1),
-            state="disabled",
-        )
-        self.next_page_button.pack(side="left", padx=(5, 0))
         self.page_label = ttk.Label(pager, text="No sequences", wraplength=200)
         self.page_label.pack(anchor="w", fill="x", pady=(3, 0))
+        self.estimate_note_var = tk.StringVar(
+            value=(
+                "Wait estimates are approximate; * assumes 1x speed. "
+                "Low RAM may slow or freeze the computer."
+            )
+        )
+        estimate_note = ttk.Label(
+            pager, textvariable=self.estimate_note_var, justify="left"
+        )
+        estimate_note.pack(anchor="w", fill="x", pady=(3, 0))
+        wrap_to_width(estimate_note)
 
         self.player_status_label = ttk.Label(
             player,
@@ -476,6 +550,7 @@ class MediaPlanGUI:
             justify="left",
         )
         self.player_status_label.pack(fill="x", anchor="w", pady=(0, 6))
+        wrap_to_width(self.player_status_label)
         self.player_surface = tk.Frame(
             player, background="black", height=260
         )
@@ -488,17 +563,19 @@ class MediaPlanGUI:
         table_frame.columnconfigure(0, weight=1)
         self.table = ttk.Treeview(
             table_frame,
-            columns=("number", "sequence", "result"),
+            columns=("number", "wait", "sequence", "result"),
             show="headings",
             selectmode="browse",
             height=15,
         )
         self.table.heading("number", text="#")
+        self.table.heading("wait", text="Est. wait")
         self.table.heading("sequence", text="Sequence (source, start–end)")
         self.table.heading("result", text="Decision")
-        self.table.column("number", width=48, stretch=False, anchor="center")
-        self.table.column("sequence", width=340, minwidth=150)
-        self.table.column("result", width=130, stretch=False)
+        self.table.column("number", width=40, stretch=False, anchor="center")
+        self.table.column("wait", width=90, stretch=False, anchor="center")
+        self.table.column("sequence", width=260, minwidth=100)
+        self.table.column("result", width=120, stretch=False)
         self.table.grid(row=0, column=0, sticky="nsew")
         table_y_scroll = ttk.Scrollbar(
             table_frame, orient="vertical", command=self.table.yview
@@ -513,6 +590,20 @@ class MediaPlanGUI:
             xscrollcommand=table_x_scroll.set,
         )
         self.table.bind("<<TreeviewSelect>>", self._candidate_selected)
+
+    def _update_review_media_layout(self, *_args):
+        panes = tuple(map(str, self.review_split.panes()))
+        player_visible = str(self.review_player_pane) in panes
+        if self.media_type_var.get() == "audio":
+            if player_visible:
+                self.review_split.forget(self.review_player_pane)
+            self.audio_review_status.pack(
+                before=self.review_controls, fill="x", pady=(0, 5)
+            )
+        else:
+            self.audio_review_status.pack_forget()
+            if not player_visible:
+                self.review_split.add(self.review_player_pane, minsize=250)
 
     def _set_design_preview(self, sections):
         self.design_preview.configure(state="normal")
@@ -569,7 +660,7 @@ class MediaPlanGUI:
 
     def _browse(self):
         selected = filedialog.askdirectory(
-            title="Choose a folder containing project media",
+            title=APP_TITLE,
             initialdir=self.path_var.get() or str(PROJECT_ROOT),
         )
         if selected:
@@ -588,8 +679,6 @@ class MediaPlanGUI:
         self.candidate_rows = []
         self.candidate_page_index = 0
         self.level = 1
-        self.level_parent_design_id = None
-        self.level_parent_ids = []
         self.terminal_level = False
         self.workflow_finished = False
         self.collection_finalized = False
@@ -783,12 +872,7 @@ class MediaPlanGUI:
     def _design_context(self):
         if self.plan_id is None:
             return "initial", len(self.confirmed_selections)
-        winners = self._winning_candidate_ids()
-        if winners:
-            return "next", len(winners)
-        if self.level == 1:
-            return "initial", len(self.confirmed_selections)
-        return "current", len(self.level_parent_ids)
+        return "next", len(self._winning_candidate_ids())
 
     def _selected_block_size(self):
         raw = self.block_size_var.get().strip()
@@ -808,7 +892,9 @@ class MediaPlanGUI:
         context, count = self._design_context()
         block_size = self._selected_block_size()
         available = supported_block_sizes(count)
-        if context == "next" and count == 1:
+        if context == "next" and count == 0:
+            description = "Mark at least one sequence to build the next level."
+        elif context == "next" and count == 1:
             description = "One good sequence: confirm to finish (k is unused)."
         elif context != "initial" and count == 2:
             description = "Two good sequences: k=2 (terminal stage, not a BIBD)."
@@ -842,7 +928,7 @@ class MediaPlanGUI:
         self.build_review_button.configure(state="normal" if can_build else "disabled")
         if hasattr(self, "refine_button"):
             self.refine_button.configure(
-                state="normal" if can_build and context == "next" else "disabled"
+                state="normal" if can_build else "disabled"
             )
 
     def _confirm_review_parameters(self, _event=None):
@@ -850,8 +936,6 @@ class MediaPlanGUI:
             context, _count = self._design_context()
             if context == "initial":
                 self._build_review()
-            elif context == "current":
-                self._rebuild_current_level()
             else:
                 self._refine_from_good()
         return "break"
@@ -866,19 +950,6 @@ class MediaPlanGUI:
             self._build_selected_plan, list(self.editor_sources),
             self.media_type_var.get(), self.editor_bpm,
             list(self.confirmed_selections), self.editor_detection, block_size,
-        )
-
-    def _rebuild_current_level(self):
-        block_size = self._selected_block_size()
-        if self.busy or block_size is None or not self.level_parent_ids:
-            return
-        if self.active_rendered is not None:
-            self._clear_candidate_preview()
-        self._start_worker(
-            self._build_next_level, self.plan_id, self.level_parent_design_id,
-            list(self.level_parent_ids),
-            _ordering_for(len(self.editor_sources), block_size),
-            self.level, block_size, require_ffmpeg=False,
         )
 
     def _build_selected_plan(
@@ -938,8 +1009,6 @@ class MediaPlanGUI:
             self.build_review_button.configure(state="disabled")
         self.refine_button.configure(state="disabled")
         self.finish_button.configure(state="disabled")
-        if hasattr(self, "play_final_button"):
-            self.play_final_button.configure(state="disabled")
         if self.plan_id is not None:
             self.table.state(["disabled"])
         self.progress.configure(mode="indeterminate", value=0)
@@ -1095,8 +1164,6 @@ class MediaPlanGUI:
                 "candidates": candidates,
                 "level": level,
                 "winner_count": result["treatment_count"],
-                "parent_design_id": parent_design_id,
-                "parent_ids": list(winner_ids),
             })
         except (
             GuiRunError, OSError, RuntimeError, ValueError, KeyError,
@@ -1104,16 +1171,9 @@ class MediaPlanGUI:
         ) as error:
             self._emit({"kind": "error", "text": str(error)})
 
-    def _renderer(self, plan_id, media_type):
-        ram = nested(
-            self.config, "render", "minimum_free_ram_mb", default=None
-        )
-        if isinstance(ram, dict):
-            ram = ram[media_type]
-        if ram is None:
-            ram = minimum_free_ram_mb_for_media_type(media_type)
+    def _renderer(self, plan_id, media_type, *, estimate_only=False):
         return VirtualSegmentRenderer(
-            Catalog(self.database),
+            None if estimate_only else Catalog(self.database),
             self.proxy_folder / ("beat-grid-" + plan_id),
             media_type,
             width=nested(
@@ -1124,12 +1184,65 @@ class MediaPlanGUI:
             ),
             frame_rate=nested(self.config, "clips", "frame_rate", default=30),
             threads=nested(self.config, "render", "ffmpeg_threads", default=2),
-            minimum_free_ram_mb=ram,
+            minimum_free_ram_mb=0,
             minimum_free_disk_gb=nested(
                 self.config, "render", "minimum_free_disk_gb", default=10
             ),
             progress_callback=self._renderer_progress,
         )
+
+    def _confirm_low_memory_render(
+        self, candidate_id, ordered_clip_ids, plan_id, media_type, parent
+    ):
+        try:
+            available = free_ram_mb()
+            threshold = nested(
+                self.config, "render", "minimum_free_ram_mb", default=None
+            )
+            if isinstance(threshold, dict):
+                threshold = threshold[media_type]
+            if threshold is None:
+                threshold = minimum_free_ram_mb_for_media_type(media_type)
+            if available >= threshold:
+                return True
+            renderer = self._renderer(plan_id, media_type)
+            work = renderer.candidate_work_seconds(candidate_id, ordered_clip_ids)
+            if work <= 0:
+                return True
+        except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as error:
+            messagebox.showerror(
+                "Cannot check render resources", str(error), parent=parent
+            )
+            return False
+
+        rate = self.render_seconds_per_work_second.get(media_type)
+        if rate is None:
+            estimate = (
+                "Uncalibrated estimate: about {} seconds, assuming one second "
+                "of processing per second of remaining media work. No render "
+                "speed has been measured yet."
+            ).format(max(1, math.ceil(work)))
+        else:
+            estimate = (
+                "Rough estimate from the last {} render: about {} seconds."
+            ).format(media_type, max(1, math.ceil(work * rate)))
+        return messagebox.askyesno(
+            "Low available memory",
+            (
+                "Only {:.0f} MB of RAM is available (the previous advisory "
+                "level was {} MB). Rendering may take much longer, slow or "
+                "freeze your computer, or fail.\n\n{}\n\n"
+                "This estimate can be very inaccurate, especially when memory "
+                "is low. Close other applications if possible. Continue?"
+            ).format(available, threshold, estimate),
+            parent=parent,
+        )
+
+    def _remember_render_timing(self, event):
+        work = event.get("work_seconds", 0)
+        elapsed = event.get("render_seconds", 0)
+        if work > 0 and elapsed > 0:
+            self.render_seconds_per_work_second[event["media_type"]] = elapsed / work
 
     def _renderer_progress(self, progress):
         if isinstance(progress, dict):
@@ -1156,6 +1269,14 @@ class MediaPlanGUI:
             and self.active_rendered is not None
         ):
             return
+        media_type = self.media_type_var.get()
+        if media_type != "video" and not self._confirm_low_memory_render(
+            candidate_id, candidate["ordered_clip_ids"], self.plan_id,
+            media_type, self.root,
+        ):
+            self.player_status_var.set("Rendering cancelled or resource check failed.")
+            self.table.selection_remove(candidate_id)
+            return
         if self.active_rendered is not None:
             self._clear_candidate_preview()
         self._start_worker(
@@ -1163,7 +1284,7 @@ class MediaPlanGUI:
             candidate_id,
             candidate["ordered_clip_ids"],
             self.plan_id,
-            self.media_type_var.get(),
+            media_type,
         )
         if self.busy:
             self.player_status_var.set("Rendering the selected sequence...")
@@ -1178,6 +1299,7 @@ class MediaPlanGUI:
                 "text": "Rendering the selected sequence preview",
             })
             renderer = self._renderer(plan_id, media_type)
+            started = time.monotonic()
             path = renderer.render_candidate(
                 candidate_id, ordered_clip_ids
             )
@@ -1185,6 +1307,9 @@ class MediaPlanGUI:
                 "kind": "candidate_ready",
                 "candidate_id": candidate_id,
                 "path": path,
+                "media_type": media_type,
+                "work_seconds": renderer.last_work_seconds,
+                "render_seconds": time.monotonic() - started,
             })
         except (
             GuiRunError, OSError, RuntimeError, ValueError, KeyError,
@@ -1226,9 +1351,13 @@ class MediaPlanGUI:
                     "{:.1f}% - {:.1f}/{:.1f} output-seconds processed "
                     "(work estimate; not wall-clock time)"
                 ).format(percentage, completed, total)
-            elapsed = _elapsed_label(
-                time.monotonic() - self.operation_started_at
-            )
+            elapsed_seconds = time.monotonic() - self.operation_started_at
+            if completed >= 1 and elapsed_seconds >= 1 and total > completed:
+                remaining = elapsed_seconds * (total - completed) / completed
+                self.current_progress_detail += (
+                    " - approximately {} remaining (observed rate; may vary)"
+                ).format(_elapsed_label(remaining))
+            elapsed = _elapsed_label(elapsed_seconds)
             self.status_var.set(
                 "{} - {} - elapsed {}".format(
                     self.current_stage,
@@ -1364,8 +1493,6 @@ class MediaPlanGUI:
             self.design_id = event["plan"]["design_id"]
             self.ordering_var.set(event["plan"]["order_mode"])
             self.level = 1
-            self.level_parent_design_id = None
-            self.level_parent_ids = []
             self.terminal_level = False
             self.workflow_finished = False
             self.collection_finalized = False
@@ -1461,8 +1588,6 @@ class MediaPlanGUI:
             self.design_id = event["result"]["design_id"]
             self.ordering_var.set(event["result"]["order_mode"])
             self.level = event["level"]
-            self.level_parent_design_id = event["parent_design_id"]
-            self.level_parent_ids = event["parent_ids"]
             self.terminal_level = event["result"]["terminal"]
             self.workflow_finished = False
             self.final_candidate_id = None
@@ -1600,6 +1725,8 @@ class MediaPlanGUI:
             )
             self._update_refinement_controls()
         elif kind == "candidate_ready":
+            self._remember_render_timing(event)
+            self._schedule_wait_estimates()
             self.busy = False
             self.progress.stop()
             self.table.state(["!disabled"])
@@ -1620,6 +1747,8 @@ class MediaPlanGUI:
             self._update_refinement_controls()
             self._play_current()
         elif kind == "sequence_preview_ready":
+            self._remember_render_timing(event)
+            self._schedule_wait_estimates()
             self.busy = False
             self.progress.stop()
             self.table.state(["!disabled"])
@@ -1639,6 +1768,7 @@ class MediaPlanGUI:
                             context["surface"],
                             context["status_var"],
                             "Cannot play sequence preview",
+                            video_output=context["video_output"],
                         )
                 except tk.TclError:
                     self.sequence_preview_context = None
@@ -1661,7 +1791,7 @@ class MediaPlanGUI:
                 )
             self._update_refinement_controls()
             self.status_var.set("The operation stopped with an error.")
-            messagebox.showerror("bibd-media", event["text"])
+            messagebox.showerror("Operation failed", event["text"])
 
     def _winning_candidate_ids(self):
         winners = []
@@ -1698,17 +1828,6 @@ class MediaPlanGUI:
         if hasattr(self, "finish_button"):
             self.finish_button.configure(
                 state="normal" if can_finish else "disabled"
-            )
-        if hasattr(self, "play_final_button"):
-            can_play_final = bool(
-                getattr(self, "final_candidate_id", None)
-                and getattr(self, "workflow_finished", False)
-                and not getattr(self, "busy", False)
-                and not getattr(self, "closing", False)
-                and getattr(self, "active_rendered", None) is None
-            )
-            self.play_final_button.configure(
-                state="normal" if can_play_final else "disabled"
             )
         if hasattr(self, "refine_button"):
             self.refine_button.configure(
@@ -1749,7 +1868,8 @@ class MediaPlanGUI:
         if self.active_rendered is not None:
             self._clear_candidate_preview()
         dialog = tk.Toplevel(self.root)
-        dialog.title("Finish this review")
+        dialog.configure(background=BACKGROUND)
+        dialog.title(APP_TITLE)
         dialog.transient(self.root)
         dialog.resizable(False, False)
         body = ttk.Frame(dialog, padding=14)
@@ -1836,41 +1956,6 @@ class MediaPlanGUI:
             "Finished as an in-memory collection; no output files were created."
         )
 
-    def _preview_final_sequence(self, dialog=None):
-        candidate = self.candidates.get(self.final_candidate_id)
-        if candidate is None:
-            messagebox.showerror(
-                "Final sequence unavailable",
-                "The final sequence is missing from the review catalog.",
-                parent=dialog,
-            )
-            return
-        try:
-            catalog = Catalog(self.database)
-            plan_details = catalog.get_beat_grid_plan(self.plan_id)
-            label = _candidate_label(catalog, candidate, plan_details)
-        except (KeyError, ValueError, sqlite3.Error) as error:
-            messagebox.showerror(
-                "Could not load final sequence",
-                str(error),
-                parent=dialog,
-            )
-            return
-        if dialog is not None:
-            dialog.destroy()
-        self._open_sequence_preview(
-            "Final sequence — playback preview",
-            (
-                "Review the final winning sequence. Playback renders a "
-                "low-resolution proxy on demand; it does not export a final "
-                "media file."
-            ),
-            [{
-                "candidate_id": self.final_candidate_id,
-                "label": label,
-            }],
-        )
-
     def _open_sequence_preview(self, title, description, items):
         candidate_ids = tuple(
             item["candidate_id"] for item in items
@@ -1890,10 +1975,15 @@ class MediaPlanGUI:
                 pass
 
         collection_window = tk.Toplevel(self.root)
-        collection_window.title(title)
+        collection_window.configure(background=BACKGROUND)
+        collection_window.title(APP_TITLE)
         collection_window.geometry("900x680")
         collection_window.minsize(700, 500)
         collection_window.transient(self.root)
+        ttk.Label(
+            collection_window, text=title, font=("Segoe UI", 11, "bold"),
+            padding=(10, 8, 10, 0),
+        ).pack(fill="x")
         ttk.Label(
             collection_window,
             text=description,
@@ -1941,25 +2031,28 @@ class MediaPlanGUI:
         player = ttk.LabelFrame(
             collection_window, text="Sequence playback", padding=8
         )
-        player.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        video_output = self.media_type_var.get() == "video"
+        player.pack(
+            fill="both" if video_output else "x", expand=video_output,
+            padx=10, pady=(0, 10),
+        )
         status_var = tk.StringVar(
             value="Select a sequence, then choose Play."
         )
         ttk.Label(
             player, textvariable=status_var, wraplength=850
         ).pack(fill="x", pady=(0, 6))
-        surface = tk.Frame(player, background="black", height=260)
-        surface.pack(fill="both", expand=True, pady=(0, 7))
-        surface.pack_propagate(False)
         controls = ttk.Frame(player)
-        controls.pack(fill="x")
+        controls.pack(side="bottom", fill="x")
+        if video_output:
+            surface = tk.Frame(player, background="black", height=260)
+            surface.pack(fill="both", expand=True, pady=(0, 7))
+            surface.pack_propagate(False)
+        else:
+            surface = player
         play_button = ttk.Button(
             controls,
-            text=(
-                "Play final sequence"
-                if len(items) == 1
-                else "Play selected sequence"
-            ),
+            text="Play selected sequence",
             command=lambda: self._play_selected_sequence(collection_table),
             state="normal" if len(items) == 1 else "disabled",
         )
@@ -1967,7 +2060,7 @@ class MediaPlanGUI:
         ttk.Button(
             controls,
             text="Pause / resume",
-            command=lambda: self._pause_playback(),
+            command=lambda: self._toggle_playback(),
         ).pack(side="left", padx=(6, 0))
         ttk.Button(
             controls,
@@ -1980,6 +2073,7 @@ class MediaPlanGUI:
             "title": title,
             "table": collection_table,
             "surface": surface,
+            "video_output": video_output,
             "status_var": status_var,
             "play_button": play_button,
             "candidate_ids": candidate_ids,
@@ -2034,6 +2128,12 @@ class MediaPlanGUI:
                 parent=context["window"],
             )
             return
+        if not self._confirm_low_memory_render(
+            candidate_id, candidate["ordered_clip_ids"], self.plan_id,
+            self.media_type_var.get(), context["window"],
+        ):
+            context["status_var"].set("Rendering cancelled or resource check failed.")
+            return
         context["status_var"].set(
             "Rendering the selected sequence preview..."
         )
@@ -2057,6 +2157,7 @@ class MediaPlanGUI:
                 "text": "Rendering sequence playback preview",
             })
             renderer = self._renderer(plan_id, media_type)
+            started = time.monotonic()
             path = renderer.render_candidate(
                 candidate_id, ordered_clip_ids
             )
@@ -2064,6 +2165,9 @@ class MediaPlanGUI:
                 "kind": "sequence_preview_ready",
                 "path": path,
                 "candidate_id": candidate_id,
+                "media_type": media_type,
+                "work_seconds": renderer.last_work_seconds,
+                "render_seconds": time.monotonic() - started,
             })
         except (
             GuiRunError, OSError, RuntimeError, ValueError, KeyError,
@@ -2104,14 +2208,14 @@ class MediaPlanGUI:
         for item in self.table.get_children():
             self.table.delete(item)
         for row in page_rows:
-            result_label = "Good" if row["outcome"] == "good" \
-                else "Unmarked (excluded)"
+            result_label = "✓" if row["outcome"] == "good" else "-"
             self.table.insert(
                 "",
                 "end",
                 iid=row["candidate_id"],
                 values=(
                     row["number"],
+                    "Estimating...",
                     row["label"],
                     result_label,
                 ),
@@ -2139,7 +2243,56 @@ class MediaPlanGUI:
                 else "disabled"
             )
         )
+        self._schedule_wait_estimates(page_rows)
         self._update_refinement_controls()
+
+    def _schedule_wait_estimates(self, page_rows=None):
+        self.estimate_generation += 1
+        generation = self.estimate_generation
+        if page_rows is None:
+            page_rows = _candidate_page(
+                self.candidate_rows, self.candidate_page_index
+            )[0]
+        if not page_rows:
+            return
+        self.estimate_note_var.set(
+            "Wait estimates are approximate; * assumes 1x speed. "
+            "Low RAM may slow or freeze the computer."
+        )
+        try:
+            renderer = self._renderer(
+                self.plan_id, self.media_type_var.get(), estimate_only=True
+            )
+        except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as error:
+            self.estimate_note_var.set(
+                "Wait estimates unavailable: {}. Low RAM may freeze "
+                "the computer.".format(error)
+            )
+            for row in page_rows:
+                self.table.set(row["candidate_id"], "wait", "Unavailable")
+            return
+        rate = self.render_seconds_per_work_second.get(self.media_type_var.get())
+
+        def update(index):
+            if generation != self.estimate_generation:
+                return
+            row = page_rows[index]
+            try:
+                work = renderer.candidate_work_seconds_from_segments(
+                    row["candidate_id"], row["segments"]
+                )
+                estimate = _wait_label(work, rate)
+            except (OSError, RuntimeError, ValueError, KeyError) as error:
+                estimate = "Unavailable"
+                self.estimate_note_var.set(
+                    "Wait estimates unavailable: {}. Low RAM may freeze "
+                    "the computer.".format(error)
+                )
+            self.table.set(row["candidate_id"], "wait", estimate)
+            if index + 1 < len(page_rows):
+                self.root.after_idle(update, index + 1)
+
+        self.root.after_idle(update, 0)
 
     def _change_candidate_page(self, offset):
         if self.busy:
@@ -2157,21 +2310,42 @@ class MediaPlanGUI:
     def _play_current(self):
         if self.active_rendered is None:
             return
+        try:
+            if (
+                self.vlc_player is not None
+                and self.vlc_module is not None
+                and self.vlc_surface is self.player_surface
+                and (
+                    self.review_playback_paused
+                    or self.vlc_player.get_state() == self.vlc_module.State.Paused
+                )
+            ):
+                self.vlc_player.set_pause(0)
+                self.review_playback_paused = False
+                self.player_status_var.set("Playback resumed.")
+                return
+        except (OSError, RuntimeError) as error:
+            self._show_playback_error(error, error_title="Cannot play sequence")
+            return
+        except self._vlc_exception_types() as error:
+            self._show_playback_error(error, error_title="Cannot play sequence")
+            return
         self._play_path(
             self.active_rendered,
             self.player_surface,
             self.player_status_var,
             "Cannot play sequence",
+            video_output=self.media_type_var.get() == "video",
         )
 
     def _play_path(
         self, path, surface, status_var, error_title, media_options=(),
         playing_message="Playing the embedded sequence preview.",
-        stop_previous=False,
+        stop_previous=False, video_output=True,
     ):
         vlc_exception = RuntimeError
         try:
-            player = self._ensure_vlc_player(surface)
+            player = self._ensure_vlc_player(surface, video_output=video_output)
             if stop_previous:
                 player.stop()
             if self.vlc_module is not None:
@@ -2183,6 +2357,8 @@ class MediaPlanGUI:
             player.audio_set_mute(False)
             if player.play() == -1:
                 raise GuiRunError("VLC could not start this sequence preview.")
+            if surface is getattr(self, "player_surface", None):
+                self.review_playback_paused = False
             status_var.set(playing_message)
         except (GuiRunError, OSError, RuntimeError) as error:
             status_var.set("Playback failed: {}".format(error))
@@ -2202,11 +2378,14 @@ class MediaPlanGUI:
             return ()
         return (self.vlc_module.VLCException,)
 
-    def _ensure_vlc_player(self, surface=None):
+    def _ensure_vlc_player(self, surface=None, video_output=True):
         surface = surface or getattr(self, "player_surface", None)
         if (
             self.vlc_player is not None
-            and getattr(self, "vlc_surface", None) is not surface
+            and (
+                self.vlc_surface is not surface
+                or self.vlc_video_output != video_output
+            )
         ):
             self._release_vlc_player()
         if self.vlc_player is not None:
@@ -2236,14 +2415,16 @@ class MediaPlanGUI:
                     "VLC could not be initialized. Install VLC Media Player."
                 )
             self.vlc_player = self.vlc_instance.media_player_new()
-            window_id = surface.winfo_id()
-            if sys.platform == "win32":
-                self.vlc_player.set_hwnd(window_id)
-            elif sys.platform == "darwin":
-                self.vlc_player.set_nsobject(window_id)
-            else:
-                self.vlc_player.set_xwindow(window_id)
+            if video_output:
+                window_id = surface.winfo_id()
+                if sys.platform == "win32":
+                    self.vlc_player.set_hwnd(window_id)
+                elif sys.platform == "darwin":
+                    self.vlc_player.set_nsobject(window_id)
+                else:
+                    self.vlc_player.set_xwindow(window_id)
             self.vlc_surface = surface
+            self.vlc_video_output = video_output
         except (
             OSError, RuntimeError, vlc_module.VLCException,
         ) as error:
@@ -2254,12 +2435,33 @@ class MediaPlanGUI:
         return self.vlc_player
 
     def _pause_playback(self):
+        if (
+            self.vlc_player is not None and self.vlc_module is not None
+            and self.vlc_surface is self.player_surface
+        ):
+            try:
+                state = self.vlc_player.get_state()
+                if state not in (
+                    self.vlc_module.State.Playing, self.vlc_module.State.Paused,
+                    self.vlc_module.State.Opening, self.vlc_module.State.Buffering,
+                ):
+                    return
+                self.vlc_player.set_pause(1)
+                self.review_playback_paused = True
+                self.player_status_var.set("Playback paused.")
+            except (OSError, RuntimeError) as error:
+                self._show_playback_error(error, error_title="Cannot pause sequence")
+            except self._vlc_exception_types() as error:
+                self._show_playback_error(error, error_title="Cannot pause sequence")
+
+    def _toggle_playback(self):
         if self.vlc_player is not None:
             self.vlc_player.pause()
 
     def _stop_playback(self, status_var=None):
         if self.vlc_player is not None:
             self.vlc_player.stop()
+            self.review_playback_paused = False
             status_var = status_var or self.player_status_var
             status_var.set("Playback stopped.")
 
@@ -2269,6 +2471,8 @@ class MediaPlanGUI:
             self.vlc_player.release()
             self.vlc_player = None
         self.vlc_surface = None
+        self.vlc_video_output = None
+        self.review_playback_paused = False
 
     def _close_sequence_preview(self, window):
         context = self.sequence_preview_context
@@ -2290,7 +2494,7 @@ class MediaPlanGUI:
             values = list(self.table.item(
                 self.active_candidate_id, "values"
             ))
-            values[2] = "Good"
+            values[3] = "✓"
             self.table.item(self.active_candidate_id, values=values)
             self.good_button.configure(state="disabled")
             self.status_var.set(
@@ -2369,6 +2573,12 @@ def main():
         )
     root = tk.Tk()
     MediaPlanGUI(root)
+    if sys.platform == "win32":
+        root.state("zoomed")
+    else:
+        root.geometry(
+            "{}x{}+0+0".format(root.winfo_screenwidth(), root.winfo_screenheight())
+        )
     root.mainloop()
 
 

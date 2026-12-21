@@ -5,6 +5,8 @@ Select segments from recordings or video, audition sequences assembled from
 them, and mark the ones worth exploring further. The app uses a balanced
 incomplete block design (BIBD) to choose which segments appear together.
 It works locally and does not upload your media.
+The interface uses original geometric artwork and a high-contrast dark theme;
+no third-party artwork is included.
 
 **Early development:** the current GUI supports segment editing and sequence
 preview, but does **not** export a finished sequence or collection. Playback
@@ -68,6 +70,7 @@ Start with three audio files of at least five seconds each, or three video
 files of at least five seconds each. Use files you have permission to work
 with. Put them in a folder **outside the repository**. Use only audio or only
 video in one project; video may contain audio.
+The application starts maximized, with standard window controls available.
 
 1. In **1. Plan**, browse to that folder. Enter `120` as the BPM and choose
    **Confirm BPM and edit segments**. This example uses a manual tempo; it
@@ -78,18 +81,24 @@ video in one project; video may contain audio.
    use **Play selected segment** or **Stop preview** as needed. Video without
    an audio track will not produce sound here.
 3. Choose **Confirm selected segments**. In **3. Review**, leave block size
-   `k` at `2` and choose **Confirm parameters and build table**. Each row is
+   `k` at `2` and choose **Confirm parameters** beside it. Each row is
    one ordered sequence, not a side-by-side comparison.
 4. Select a row and wait for its low-resolution preview to render and play.
-   Mark a sequence **Good** to keep it for refinement; unmarked sequences are
-   excluded from the next level. The divider between the table and player can
-   be dragged.
-5. After marking sequences, choose **Build next level from good sequences**
+   Select **✓** to keep a sequence for refinement; unmarked sequences are
+   excluded from the next level. Video projects have a draggable divider
+   between the table and player. Audio projects use the space for the table
+   and retain the playback controls. The **Est. wait** column is an approximate
+   render time; `*` marks an uncalibrated first estimate.
+5. After marking sequences, choose **Iterate**
    to explore combinations of retained sequences. **Finish / exit options**
    offers a collection preview or exit; it does not export a final file.
 
+Open **4. Details** for the plan overview, BIBD and ordering information.
+
 For more control, the app can estimate BPM from up to 20 files, or read
-tempo markers and source-item placement from a REAPER project. See the
+tempo markers and source-item placement from a REAPER project. BPM detection
+is under construction and is not typically accurate; verify or enter the BPM.
+See the
 [detailed workflow](#detailed-workflow) for how snapping and refinement work.
 
 ## Current limitations
@@ -105,9 +114,11 @@ tempo markers and source-item placement from a REAPER project. See the
   not detect the recording's beat phase. With REAPER metadata, one selected
   BPM is used throughout; tempo changes are not followed. REAPER effects and
   item-speed processing are not applied to previews.
-- Encoding is lazy, so the first preview can take time. Rendering requires at
-  least 10 GB free disk and the configured free-RAM floor: 640 MB for audio,
-  1500 MB for video. These are admission checks, not guarantees of peak use.
+- Encoding is lazy, so the first preview can take time. GUI previews require
+  at least 10 GB free disk. Below the configured advisory RAM level (default
+  640 MB audio, 1500 MB video), audio review and final previews warn and let
+  you cancel or continue. Video review starts without a warning; low memory
+  can cause severe slowdowns, failure or a system freeze.
 - Source media is read-only. Decisions and proxy files are stored locally in
   the project directory; keep backups of anything important.
 
@@ -125,8 +136,9 @@ tempo markers and source-item placement from a REAPER project. See the
   tempos requires choosing a marker or entering a BPM.
 - **A segment does not fit:** click earlier in the file, choose fewer beats,
   or use free resizing. At least three selected segments are needed to proceed.
-- **Rendering is refused:** check the available disk and RAM, and read the
-  error shown in the app. A preview is rendered only when selected.
+- **Rendering is refused or fails:** check the error, free disk and RAM.
+  Close other applications if memory is low. A preview is rendered only when
+  selected.
 - **REAPER metadata is rejected:** use only one `.rpp` in the source folder.
   Unsupported source sections or stretch markers in the first item are
   reported; see the [detailed workflow](#detailed-workflow).
@@ -186,9 +198,11 @@ number of candidates: one FFmpeg worker processes streams sequentially. More
 candidates increase total render time and proxy storage; the review-budget and
 disk guards bound those costs. Clipping and proxy rendering use one worker and
 at most two FFmpeg threads.
-They refuse video work below 1500 MB free RAM and audio work below 640 MB;
-both require at least 10 GB free disk. These are free-memory floors, not the
-amount the operation is expected to consume. Frame/sample decoding uses
+The CLI refuses video work below 1500 MB free RAM and audio work below 640 MB.
+GUI audio review and final previews warn instead; GUI video review does not
+interrupt playback for a warning. Both workflows require at least 10 GB free
+disk. The RAM levels are not the amount the operation is expected to consume.
+Frame/sample decoding uses
 bounded stdout chunks; whole media is never loaded into NumPy. Raw source
 files are registered read-only and are never modified. The application uses
 no cloud services, telemetry, or external APIs.
@@ -215,7 +229,7 @@ The Python VLC binding is installed with the app; the native VLC runtime is
 loaded only when a sequence is played. On Windows, FFmpeg and ffprobe run
 without opening console windows.
 
-The GUI has three tabs. On **1. Plan**, enter or browse to a directory of
+The GUI has four tabs. On **1. Plan**, enter or browse to a directory of
 project media and select **Scan folder / detect BPM**.
 If the folder contains one REAPER `.rpp` project, the scan reads its tempo
 markers instead. When it contains multiple tempos, choose a marker from
@@ -266,9 +280,9 @@ On **3. Review**, the selected segment count supplies \(v\). Enter a supported
 block size \(k\) from 2 to 5 and press Enter or confirm the parameters to build
 the candidate table. Invalid entries do not start a build. The interface shows
 the supported values for the current number of treatments, and derives
-\(b\), \(r\), and \(\lambda\). Before marking any sequences good, changing
-\(k\) rebuilds the current level; after marking good sequences, it selects
-\(k\) for the next level. Available sizes are:
+\(b\), \(r\), and \(\lambda\). Once a level exists, mark sequences to retain;
+**Confirm parameters** and **Iterate** both build the next level using the
+selected \(k\). Available sizes are:
 
 | Treatments \(v\) | Supported \(k\) |
 |---|---|
@@ -283,15 +297,16 @@ These are supported small constructions, not a claim that other BIBDs do not
 exist. Change the number of segments to access a different supported \(k\).
 With fewer than 10 registered source files, all permutations are included for
 \(k \le 4\), and cyclic shifts for \(k=5\); otherwise fixed order is used.
-The table has its own scrollbars; drag the divider between it and the player
-to resize them. Playback and review buttons remain below both panels. A page
-contains up to 100 candidate rows.
+The table has its own scrollbars; for video, drag the divider between it and
+the player to resize them. Playback and review buttons are above the table.
+Each page contains up to 100 candidate rows.
 
 Each row is one sequence candidate. Selecting a row lazily renders and
-automatically plays that sequence in the embedded VLC panel. Use **Play
-current media**, **Pause / resume**, and **Stop** to control playback. Select
-**Good** to retain the sequence for the next level. There is no negative
-action: leaving a candidate unmarked excludes it from refinement. Positive
+automatically plays that sequence through VLC, with video embedded when
+present. Use **▶** to play or resume, **❚❚** to pause, and **■** to stop.
+Select **✓** to retain the sequence for the next level. The Decision column
+shows **✓** for retained sequences and **-** for unmarked sequences. There is
+no negative action: leaving a candidate unmarked excludes it from refinement. Positive
 decisions are saved to the local SQLite catalog immediately, and previously
 marked candidates remain marked when revisited. Selecting another row replaces
 the current preview. Playback and Good controls are enabled when the selected
@@ -299,27 +314,31 @@ sequence is ready; Good is disabled again once that sequence is marked.
 During rendering, the status line and progress bar show the current segment or
 assembly stage, percentage, output-media seconds processed versus estimated
 total work, and elapsed wall time. The percentage is based on encoded media
-duration, not a wall-clock ETA; codec and source complexity mean equal
-media-seconds can take different amounts of time. Cache hits are identified
-separately, and the diagnostic distinguishes segment encoding from candidate
-assembly.
+duration. When enough progress is available, a rough remaining-time estimate
+uses the observed rate; codec and source complexity mean it can be inaccurate.
+The wait column and low-memory warning estimate time using the last same-media
+render in this session, or an uncalibrated real-time assumption for the first.
+Wait estimates account for cached segments and sequence proxies, and refresh
+after a render. They can be very inaccurate, especially when memory is low.
+Cache hits are identified separately, and the diagnostic distinguishes
+segment encoding from candidate assembly.
 The GUI never runs Bradley-Terry, Elo, or any other ranking.
 
 After marking winners, the interface shows supported \(k\) values for the
 number of distinct good sequences. Choose \(k\) again and press Enter or
-**Build next level from good sequences**. Each new candidate joins \(k\)
+**Iterate** (or **Confirm parameters**). Each new candidate joins \(k\)
 complete parent sequences. Repeated wins for the same ordered sequence count
 once, and durations can differ. When two parents remain, fixed-order mode
 joins them directly; both-orders mode offers two more rows, one per order.
 That final two-parent stage is not a BIBD. Directed-pair coverage is measured
-and shown in the design preview; fixed order does not imply balanced coverage.
+and shown in **4. Details**; fixed order does not imply balanced coverage.
 
 **Finish / exit options** can be used at any level. **Finish as collection**
 shows the distinct good sequences in an in-memory preview. **Exit without
 collection** closes the GUI without creating a collection or output files.
 Good-sequence decisions already recorded remain in the local SQLite catalog.
-The terminal winner has a **Play final sequence** button on the finished
-review screen, and selecting a collection row starts embedded playback.
+Use **Finish as collection** to preview a terminal winner; selecting a
+collection row starts embedded playback.
 Scrollable sequence lists are provided in the final and collection previews.
 These actions lazily render or reuse low-resolution preview proxies; they do
 not create a combined final media file or output destination.

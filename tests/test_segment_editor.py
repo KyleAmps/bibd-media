@@ -50,6 +50,31 @@ def test_timeline_creates_overlapping_segments_and_resizes(editor):
     assert len(changes) >= 5
 
 
+def test_segment_timestamp_has_dark_backdrop_and_fits_timeline_edges(editor):
+    widget, _changes = editor
+    widget.beats.set("1")
+    for seconds in (0, 9.5):
+        widget._press("one", widget._x("one", seconds))
+    canvas = widget.widgets["one"]["canvas"]
+    timestamps = [
+        item for item in canvas.find_all()
+        if canvas.type(item) == "text" and "-" in canvas.itemcget(item, "text")
+    ]
+    assert len(timestamps) == 2
+    for item in timestamps:
+        left, top, right, bottom = canvas.bbox(item)
+        assert 0 <= left < right <= int(canvas["width"])
+        assert any(
+            canvas.type(other) == "rectangle"
+            and canvas.itemcget(other, "fill") == "#20252b"
+            and canvas.bbox(other)[0] <= left
+            and canvas.bbox(other)[1] <= top
+            and canvas.bbox(other)[2] >= right
+            and canvas.bbox(other)[3] >= bottom
+            for other in canvas.find_all()
+        )
+
+
 def test_selection_replays_and_resize_uses_final_boundaries(editor):
     widget, _changes = editor
     previews = []

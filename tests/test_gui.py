@@ -1,4 +1,5 @@
 import builtins
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +13,7 @@ from bibd_media.gui import (
     _source_inventory_lines,
     _source_numbers,
     _time_label,
+    _wait_label,
 )
 
 
@@ -121,6 +123,40 @@ class FakeWindow:
         return True
 
 
+@pytest.mark.parametrize("method", ["showerror", "showinfo", "askyesno"])
+def test_native_dialogs_use_app_title_and_preserve_context(monkeypatch, method):
+    from bibd_media import dialogs
+
+    calls = []
+    monkeypatch.setattr(
+        dialogs.messagebox, method,
+        lambda *args, **kwargs: calls.append((args, kwargs)) or "result",
+    )
+    assert getattr(dialogs, method)("Heading", "Details", parent="window") == "result"
+    assert calls == [(("B.I.M.B.O.", "Heading\n\nDetails"), {"parent": "window"})]
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_main_starts_maximized(monkeypatch, platform):
+    import bibd_media.gui as gui_module
+
+    calls = []
+    root = SimpleNamespace(
+        state=lambda value: calls.append(("state", value)),
+        geometry=lambda value: calls.append(("geometry", value)),
+        winfo_screenwidth=lambda: 1920,
+        winfo_screenheight=lambda: 1080,
+        mainloop=lambda: calls.append(("mainloop",)),
+    )
+    monkeypatch.setattr(gui_module, "tk", SimpleNamespace(Tk=lambda: root))
+    monkeypatch.setattr(gui_module, "MediaPlanGUI", lambda window: calls.append(("gui", window)))
+    monkeypatch.setattr(gui_module.sys, "platform", platform)
+
+    gui_module.main()
+    expected = ("state", "zoomed") if platform == "win32" else ("geometry", "1920x1080+0+0")
+    assert calls == [("gui", root), expected, ("mainloop",)]
+
+
 def test_review_controls_remain_visible_and_usable_when_resizing(monkeypatch):
     import tkinter as tk
 
@@ -148,9 +184,10 @@ def test_review_controls_remain_visible_and_usable_when_resizing(monkeypatch):
         root.update()
 
         buttons = [
+            gui.build_review_button,
             gui.play_current_button, gui.pause_button, gui.stop_button,
-            gui.good_button, gui.refine_button, gui.finish_button,
-            gui.play_final_button, gui.previous_page_button, gui.next_page_button,
+            gui.good_button, gui.refine_button,
+            gui.finish_button, gui.previous_page_button, gui.next_page_button,
         ]
 
         def assert_buttons_visible():
@@ -177,6 +214,15 @@ def test_review_controls_remain_visible_and_usable_when_resizing(monkeypatch):
                     parent = parent.master
 
         assert_buttons_visible()
+        assert all(button.master is gui.review_controls for button in buttons)
+        assert gui.block_size_entry.master is gui.build_review_button.master
+        assert gui.block_size_entry.winfo_rootx() < gui.build_review_button.winfo_rootx()
+        assert max(button.winfo_rooty() for button in buttons) < min(
+            button.winfo_rooty() + button.winfo_height() for button in buttons
+        )
+        assert [button.winfo_rootx() for button in buttons] == sorted(
+            button.winfo_rootx() for button in buttons
+        )
         gui.review_split.sash_place(0, 280, 0)
         root.update()
         small_table = gui.table.winfo_width()
@@ -196,10 +242,167 @@ def test_review_controls_remain_visible_and_usable_when_resizing(monkeypatch):
         root.geometry("1060x760")
         root.update()
         assert_buttons_visible()
-        for button in buttons[:4]:
+        for button in buttons[1:5]:
             button.configure(state="normal")
             button.invoke()
         assert calls == ["play", "pause", "stop", "good"]
+    finally:
+        root.destroy()
+
+
+def test_studio_theme_text_contrast_and_plan_controls_at_minimum_size():
+    import tkinter as tk
+    from tkinter import ttk
+
+    def luminance(color):
+        channels = [int(color[index:index + 2], 16) / 255 for index in (1, 3, 5)]
+        linear = [
+            channel / 12.92 if channel <= 0.04045
+            else ((channel + 0.055) / 1.055) ** 2.4
+            for channel in channels
+        ]
+        return sum(weight * channel for weight, channel in zip(
+            (0.2126, 0.7152, 0.0722), linear
+        ))
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    try:
+        gui = MediaPlanGUI(root)
+        root.geometry("820x620")
+        root.update()
+        style = ttk.Style(root)
+        for widget_style, background, state in (
+            ("TLabel", "background", ()),
+            ("TLabelframe.Label", "background", ()),
+            ("TButton", "background", ()),
+            ("TButton", "background", ("disabled",)),
+            ("TEntry", "fieldbackground", ()),
+            ("TCombobox", "fieldbackground", ("readonly",)),
+            ("TNotebook.Tab", "background", ("selected",)),
+            ("TNotebook.Tab", "background", ("disabled",)),
+            ("Treeview", "background", ()),
+            ("Treeview", "background", ("selected",)),
+        ):
+            foreground = luminance(style.lookup(widget_style, "foreground", state))
+            back = luminance(style.lookup(widget_style, background, state))
+            assert (max(foreground, back) + 0.05) / (min(foreground, back) + 0.05) >= 4.5
+
+        for control in (
+            gui.path_entry, gui.browse_button, gui.analyze_button,
+            gui.confirm_button, gui.reaper_marker_entry,
+        ):
+            assert control.winfo_ismapped()
+            assert control.winfo_width() >= control.winfo_reqwidth()
+            assert control.winfo_rootx() + control.winfo_width() <= (
+                gui.plan_tab.winfo_rootx() + gui.plan_tab.winfo_width()
+            )
+        gui.notebook.tab(gui.edit_tab, state="normal")
+        gui.notebook.select(gui.edit_tab)
+        root.update()
+        controls = gui.segment_editor.winfo_children()[0]
+        for control in controls.winfo_children():
+            assert control.winfo_ismapped()
+            assert control.winfo_width() >= control.winfo_reqwidth()
+            assert control.winfo_rootx() + control.winfo_width() <= (
+                gui.edit_tab.winfo_rootx() + gui.edit_tab.winfo_width()
+            )
+    finally:
+        root.destroy()
+
+
+def test_segment_confirmation_is_at_top_and_review_icons_share_a_style():
+    import tkinter as tk
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    try:
+        gui = MediaPlanGUI(root)
+        root.geometry("820x620")
+        root.update()
+        plan_inputs = gui.plan_tab.winfo_children()[0]
+        assert root.title() == "B.I.M.B.O."
+        assert any(
+            widget.cget("text") == (
+                "Hi! Welcome to B.I.M.B.O.! The media palette tool for sonci "
+                "and visual artists. B.I.M.B.O. stands for Balanced Incomplete "
+                "Media Block Oberver and is not a slur against women. "
+                "Fight the power! Enjoy!"
+            )
+            for widget in plan_inputs.winfo_children()
+            if widget.winfo_class() == "TLabel"
+        )
+        assert any(
+            "BPM detection is under construction" in str(widget.cget("text"))
+            and widget.winfo_ismapped()
+            for widget in plan_inputs.winfo_children()
+            if widget.winfo_class() == "TLabel"
+        )
+        gui.notebook.tab(gui.edit_tab, state="normal")
+        gui.notebook.select(gui.edit_tab)
+        root.update()
+        assert gui.confirm_segments_button.winfo_ismapped()
+        assert gui.confirm_segments_button.winfo_rooty() < (
+            gui.segment_editor.winfo_rooty()
+        )
+        buttons = [
+            gui.play_current_button, gui.pause_button,
+            gui.stop_button, gui.good_button,
+        ]
+        assert [button["text"] for button in buttons] == ["▶", "❚❚", "■", "✓"]
+        assert {button["style"] for button in buttons} == {"Icon.TButton"}
+        assert gui.refine_button["text"] == "Iterate"
+        assert not hasattr(gui, "play_final_button")
+    finally:
+        root.destroy()
+
+
+@pytest.mark.parametrize("item_count", [1, 2])
+def test_audio_omits_video_surfaces_in_review_and_sequence_previews(item_count):
+    import tkinter as tk
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    try:
+        gui = MediaPlanGUI(root)
+        gui.notebook.tab(gui.review_tab, state="normal")
+        gui.notebook.select(gui.review_tab)
+        items = [
+            {"candidate_id": "one", "label": "First"},
+            {"candidate_id": "two", "label": "Second"},
+        ][:item_count]
+        gui._play_selected_sequence = lambda _table: None
+        for media_type in ("audio", "video", "audio"):
+            gui.media_type_var.set(media_type)
+            root.update()
+            panes = tuple(map(str, gui.review_split.panes()))
+            assert (str(gui.review_player_pane) in panes) == (media_type == "video")
+            assert bool(gui.audio_review_status.winfo_ismapped()) == (
+                media_type == "audio"
+            )
+            for button in (gui.play_current_button, gui.pause_button, gui.stop_button):
+                assert button.winfo_ismapped()
+
+            gui._open_sequence_preview("Preview", "Choose a sequence.", items)
+            root.update()
+            context = gui.sequence_preview_context
+            assert context["video_output"] == (media_type == "video")
+            if media_type == "audio":
+                assert context["surface"] is context["play_button"].master.master
+            else:
+                assert context["surface"].winfo_ismapped()
+            assert context["play_button"].winfo_ismapped(), (
+                media_type, context["window"].geometry(),
+                context["surface"].winfo_geometry(),
+                context["play_button"].master.winfo_geometry(),
+            )
+            gui._close_sequence_preview(context["window"])
     finally:
         root.destroy()
 
@@ -238,14 +441,128 @@ def test_candidate_table_populates_all_21_pilot_rows():
     gui.page_label = FakeVariable()
     gui.previous_page_button = FakeButton()
     gui.next_page_button = FakeButton()
+    gui._schedule_wait_estimates = lambda *_args: None
 
     gui._populate_candidate_page()
 
     assert len(gui.table.items) == 21
     assert gui.page_label.text.endswith("sequences 1–21 of 21")
     assert next(iter(gui.table.items.values())) == (
-        1, "Sequence 1", "Unmarked (excluded)"
+        1, "Estimating...", "Sequence 1", "-"
     )
+
+
+def test_wait_estimates_refresh_for_cache_and_observed_render_speed(tmp_path):
+    from bibd_media.virtual_render import VirtualSegmentRenderer
+
+    class Scheduler:
+        def __init__(self):
+            self.queue = []
+
+        def after_idle(self, callback, *args):
+            self.queue.append((callback, args))
+
+        def drain(self):
+            while self.queue:
+                callback, args = self.queue.pop(0)
+                callback(*args)
+
+    class Table:
+        def __init__(self):
+            self.values = {}
+
+        def set(self, candidate_id, column, value):
+            assert column == "wait"
+            self.values[candidate_id] = value
+
+    first = {"segment_id": "one", "duration_seconds": 2}
+    second = {"segment_id": "two", "duration_seconds": 3}
+    rows = [
+        {"candidate_id": "a", "segments": [first, second]},
+        {"candidate_id": "b", "segments": [first, first]},
+    ]
+    renderer = VirtualSegmentRenderer(None, tmp_path, "video")
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.root = Scheduler()
+    gui.table = Table()
+    gui.plan_id = "plan"
+    gui.media_type_var = FakeVariable()
+    gui.media_type_var.set("video")
+    gui.estimate_note_var = FakeVariable()
+    gui.estimate_generation = 0
+    gui.render_seconds_per_work_second = {}
+    gui._renderer = lambda *_args, **_kwargs: renderer
+
+    gui._schedule_wait_estimates(rows)
+    assert not gui.table.values
+    gui.root.drain()
+    assert gui.table.values == {"a": "~10s*", "b": "~6s*"}
+
+    gui._schedule_wait_estimates(rows)
+    renderer.segment_dir.mkdir()
+    renderer._segment_path("one").write_bytes(b"cached")
+    renderer._segment_path("two").write_bytes(b"cached")
+    renderer.candidate_dir.mkdir()
+    renderer._candidate_path("a").write_bytes(b"cached")
+    gui.render_seconds_per_work_second["video"] = 2
+    gui._schedule_wait_estimates(rows)
+    gui.root.drain()
+    assert gui.table.values == {"a": "Cached", "b": "~8s"}
+
+
+def test_wait_estimate_formats_duration_and_uncertainty():
+    assert _wait_label(0, None) == "Cached"
+    assert _wait_label(60.2, None) == "~1m01s*"
+    assert _wait_label(3600, 1) == "~1h00m"
+
+
+def test_details_tab_contains_design_text_and_review_has_wait_column():
+    import tkinter as tk
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    try:
+        gui = MediaPlanGUI(root)
+        assert [gui.notebook.tab(tab, "text") for tab in gui.notebook.tabs()] == [
+            "1. Plan", "2. Edit", "3. Review", "4. Details",
+        ]
+        assert gui.design_preview.master.master == gui.details_tab
+        assert gui.table["columns"] == ("number", "wait", "sequence", "result")
+        gui._set_design_preview([("Plan overview", "Current design")])
+        assert "Current design" in gui.design_preview.get("1.0", "end")
+    finally:
+        root.destroy()
+
+
+def test_review_table_updates_wait_column_without_rebuilding_rows():
+    import tkinter as tk
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    root.withdraw()
+    try:
+        gui = MediaPlanGUI(root)
+        gui.plan_id = "plan"
+        gui.media_type_var.set("video")
+        gui.candidate_rows = [{
+            "candidate_id": "candidate", "number": 1, "label": "First",
+            "outcome": None, "segments": [{"segment_id": "one"}],
+        }]
+        gui._renderer = lambda *_args, **_kwargs: type(
+            "Renderer", (),
+            {"candidate_work_seconds_from_segments": lambda *_args: 15},
+        )()
+        gui._populate_candidate_page()
+        root.update()
+        assert gui.table.item("candidate", "values") == (
+            "1", "~15s*", "First", "-"
+        )
+    finally:
+        root.destroy()
 
 
 def test_time_label_formats_segment_offsets():
@@ -311,6 +628,156 @@ def test_selecting_candidate_starts_render():
     assert renders == [True]
 
 
+def test_low_memory_warning_estimates_and_can_be_declined(monkeypatch):
+    import bibd_media.gui as gui_module
+
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.config = {}
+    gui.render_seconds_per_work_second = {}
+    gui._renderer = lambda *_args: type(
+        "Renderer", (), {"candidate_work_seconds": lambda *_args: 12}
+    )()
+    monkeypatch.setattr(gui_module, "free_ram_mb", lambda: 994)
+    dialogs = []
+    monkeypatch.setattr(
+        gui_module.messagebox, "askyesno",
+        lambda title, text, **kwargs: dialogs.append((title, text, kwargs)) or False,
+    )
+
+    assert not gui._confirm_low_memory_render("candidate", ["one"], "plan", "video", None)
+    assert "994 MB" in dialogs[-1][1]
+    assert "about 12 seconds" in dialogs[-1][1]
+    assert "Uncalibrated" in dialogs[-1][1]
+    assert "freeze" in dialogs[-1][1]
+
+    gui._remember_render_timing({
+        "media_type": "video", "work_seconds": 10, "render_seconds": 25,
+    })
+    assert not gui._confirm_low_memory_render("candidate", ["one"], "plan", "video", None)
+    assert "last video render" in dialogs[-1][1]
+    assert "about 30 seconds" in dialogs[-1][1]
+
+    monkeypatch.setattr(gui_module.messagebox, "askyesno", lambda *_args, **_kw: True)
+    assert gui._confirm_low_memory_render("candidate", ["one"], "plan", "video", None)
+
+    monkeypatch.setattr(gui_module, "free_ram_mb", lambda: 2000)
+    assert gui._confirm_low_memory_render("candidate", ["one"], "plan", "video", None)
+    assert len(dialogs) == 2
+
+
+def test_low_memory_warning_skips_cached_work_and_reports_check_errors(monkeypatch):
+    import bibd_media.gui as gui_module
+
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.config = {}
+    gui.render_seconds_per_work_second = {}
+    monkeypatch.setattr(gui_module, "free_ram_mb", lambda: 100)
+    gui._renderer = lambda *_args: type(
+        "Renderer", (), {"candidate_work_seconds": lambda *_args: 0}
+    )()
+    assert gui._confirm_low_memory_render("candidate", ["one"], "plan", "video", None)
+
+    def fail_check():
+        raise OSError("memory check failed")
+
+    errors = []
+    monkeypatch.setattr(gui_module, "free_ram_mb", fail_check)
+    monkeypatch.setattr(
+        gui_module.messagebox, "showerror",
+        lambda title, text, **_kwargs: errors.append((title, text)),
+    )
+    assert not gui._confirm_low_memory_render("candidate", ["one"], "plan", "video", None)
+    assert errors == [("Cannot check render resources", "memory check failed")]
+
+
+def test_gui_renderer_disables_ram_refusal_but_keeps_disk_guard(tmp_path, monkeypatch):
+    import bibd_media.gui as gui_module
+
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.config = {"render": {"minimum_free_disk_gb": 10}}
+    gui.database = tmp_path / "catalog.sqlite"
+    gui.proxy_folder = tmp_path
+    captured = {}
+    monkeypatch.setattr(
+        gui_module, "VirtualSegmentRenderer",
+        lambda *_args, **kwargs: captured.update(kwargs),
+    )
+
+    gui._renderer("plan", "video")
+
+    assert captured["minimum_free_ram_mb"] == 0
+    assert captured["minimum_free_disk_gb"] == 10
+    assert captured["threads"] == 2
+
+
+def test_wait_estimator_does_not_open_the_catalog(tmp_path, monkeypatch):
+    import bibd_media.gui as gui_module
+
+    def unexpected_catalog(_path):
+        raise AssertionError("wait estimates must not open the catalog")
+
+    monkeypatch.setattr(gui_module, "Catalog", unexpected_catalog)
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.config = {}
+    gui.database = tmp_path / "catalog.sqlite"
+    gui.proxy_folder = tmp_path
+
+    renderer = gui._renderer("plan", "video", estimate_only=True)
+
+    assert renderer.catalog is None
+
+
+@pytest.mark.parametrize("media_type,continue_render,expected", [
+    ("audio", False, False), ("audio", True, True), ("video", False, True),
+])
+def test_review_video_renders_without_low_memory_confirmation(
+    media_type, continue_render, expected,
+):
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.root = object()
+    gui.plan_id = "plan"
+    gui.table = FakeTable(("candidate",))
+    removed = []
+    gui.table.selection_remove = removed.append
+    gui.candidates = {"candidate": {"ordered_clip_ids": ["one"]}}
+    gui.active_candidate_id = None
+    gui.active_rendered = None
+    gui.media_type_var = FakeVariable()
+    gui.media_type_var.set(media_type)
+    gui.player_status_var = FakeVariable()
+    gui.busy = False
+    gui._confirm_low_memory_render = lambda *_args: continue_render
+    calls = []
+    gui._start_worker = lambda *args: calls.append(args)
+
+    gui._render_selected_candidate()
+
+    assert bool(calls) is expected
+    assert removed == ([] if expected else ["candidate"])
+
+
+def test_cancel_low_memory_final_preview_does_not_render():
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.busy = False
+    table = FakeTable(("candidate",))
+    status = FakeVariable()
+    gui.sequence_preview_context = {
+        "window": object(), "status_var": status,
+    }
+    gui.candidates = {"candidate": {"ordered_clip_ids": ["one"]}}
+    gui.plan_id = "plan"
+    gui.media_type_var = FakeVariable()
+    gui.media_type_var.set("video")
+    gui._confirm_low_memory_render = lambda *_args: False
+    calls = []
+    gui._start_worker = lambda *args: calls.append(args)
+
+    gui._play_selected_sequence(table)
+
+    assert not calls
+    assert "cancelled" in status.get()
+
+
 def test_good_candidate_winners_are_deduplicated_as_sequences():
     gui = MediaPlanGUI.__new__(MediaPlanGUI)
     gui.final_candidate_id = None
@@ -356,7 +823,7 @@ def test_a_is_good_persists_positive_decision(monkeypatch):
     gui.rows = {"candidate-1": {"outcome": None}}
     gui.table = FakeRowTable()
     gui.table.items["candidate-1"] = (
-        1, "Sequence 1", "Unmarked (excluded)"
+        1, "~10s*", "Sequence 1", "-"
     )
     gui.good_button = FakeButton()
     gui.status_var = FakeVariable()
@@ -375,7 +842,7 @@ def test_a_is_good_persists_positive_decision(monkeypatch):
 
     assert saved == ["candidate-1"]
     assert gui.rows["candidate-1"]["outcome"] == "good"
-    assert gui.table.items["candidate-1"] == [1, "Sequence 1", "Good"]
+    assert gui.table.items["candidate-1"] == [1, "~10s*", "Sequence 1", "✓"]
     assert gui.good_button.state == "disabled"
     assert gui.refine_button.state == "normal"
 
@@ -476,6 +943,51 @@ def test_review_k_entry_validates_enter_for_each_level():
         root.destroy()
 
 
+def test_confirm_and_iterate_use_same_selected_parameters():
+    import tkinter as tk
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    root.withdraw()
+    try:
+        gui = MediaPlanGUI(root)
+        gui.editor_sources = [{"media_id": "one"}]
+        gui.confirmed_selections = [{} for _ in range(7)]
+        calls = []
+        gui._build_review = lambda: calls.append(("initial", gui.block_size_var.get()))
+        gui._refine_from_good = lambda: calls.append(("next", gui.block_size_var.get()))
+        gui.block_size_var.set("3")
+        gui.build_review_button.invoke()
+        gui.refine_button.invoke()
+        assert calls == [("initial", "3"), ("initial", "3")]
+
+        gui.plan_id = "plan"
+        gui.candidate_rows = [
+            {"candidate_id": str(index), "outcome": "good"}
+            for index in range(7)
+        ]
+        gui.candidates = {
+            str(index): {"ordered_clip_ids": [str(index)]}
+            for index in range(7)
+        }
+        gui.block_size_var.set("4")
+        gui.build_review_button.invoke()
+        gui.refine_button.invoke()
+        assert calls[-2:] == [("next", "4"), ("next", "4")]
+
+        gui.block_size_var.set("x")
+        gui.build_review_button.invoke()
+        gui.refine_button.invoke()
+        gui._confirm_review_parameters()
+        assert len(calls) == 4
+        assert str(gui.build_review_button["state"]) == "disabled"
+        assert str(gui.refine_button["state"]) == "disabled"
+    finally:
+        root.destroy()
+
+
 def test_render_progress_is_numeric_and_visible():
     import time
 
@@ -518,7 +1030,8 @@ def test_design_preview_uses_separate_bold_sections_and_paragraphs():
     ]
 
 
-def test_current_sequence_plays_in_embedded_player():
+@pytest.mark.parametrize("media_type", ["audio", "video"])
+def test_current_sequence_plays_in_embedded_player(media_type):
     gui = MediaPlanGUI.__new__(MediaPlanGUI)
     gui.active_rendered = "review/candidate.m4a"
     gui.vlc_module = None
@@ -527,6 +1040,9 @@ def test_current_sequence_plays_in_embedded_player():
     gui.player_status_var = FakeVariable()
     gui.player_surface = object()
     gui.vlc_surface = gui.player_surface
+    gui.vlc_video_output = media_type == "video"
+    gui.media_type_var = FakeVariable()
+    gui.media_type_var.set(media_type)
 
     gui._play_current()
 
@@ -536,6 +1052,61 @@ def test_current_sequence_plays_in_embedded_player():
         ("play",),
     ]
     assert gui.player_status_var.value == "Playing the embedded sequence preview."
+
+
+def test_review_pause_is_idempotent_and_play_resumes_without_restarting():
+    from types import SimpleNamespace
+
+    class Player:
+        def __init__(self):
+            self.state = "playing"
+            self.calls = []
+
+        def get_state(self):
+            return self.state
+
+        def set_pause(self, paused):
+            self.calls.append(("pause", paused))
+            self.state = "paused" if paused else "playing"
+
+        def play(self):
+            self.calls.append(("play",))
+            self.state = "playing"
+            return 0
+
+        def stop(self):
+            self.calls.append(("stop",))
+            self.state = "stopped"
+
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.active_rendered = "candidate.mp4"
+    gui.player_surface = object()
+    gui.vlc_surface = gui.player_surface
+    gui.vlc_player = Player()
+    gui.vlc_module = SimpleNamespace(
+        State=SimpleNamespace(
+            Paused="paused", Playing="playing", Opening="opening",
+            Buffering="buffering",
+        ),
+        VLCException=RuntimeError,
+    )
+    gui.player_status_var = FakeVariable()
+    gui._play_path = lambda *_args, **_kwargs: pytest.fail("playback restarted")
+
+    gui._pause_playback()
+    gui._pause_playback()
+    gui._play_current()
+
+    assert gui.vlc_player.calls == [("pause", 1), ("pause", 1), ("pause", 0)]
+    assert gui.player_status_var.get() == "Playback resumed."
+    gui._stop_playback()
+    gui._pause_playback()
+    restarted = []
+    gui.media_type_var = FakeVariable()
+    gui.media_type_var.set("video")
+    gui._play_path = lambda *_args, **_kwargs: restarted.append(True)
+    gui._play_current()
+    assert restarted == [True]
 
 
 def test_selected_editor_segment_uses_bounded_audio_playback():
@@ -559,6 +1130,7 @@ def test_selected_editor_segment_uses_bounded_audio_playback():
     gui = MediaPlanGUI.__new__(MediaPlanGUI)
     gui.segment_editor = type("Editor", (), {"playback_status": FakeVariable()})()
     gui.vlc_surface = gui.segment_editor
+    gui.vlc_video_output = True
     gui.vlc_player = Player()
     gui.vlc_module = None
     gui.vlc_instance = Instance()
@@ -609,6 +1181,8 @@ def test_selected_collection_sequence_starts_lazy_render():
     gui.plan_id = "plan-1"
     gui.media_type_var = FakeVariable()
     gui.media_type_var.set("audio")
+    gui.sequence_preview_context["window"] = object()
+    gui._confirm_low_memory_render = lambda *_args: True
     calls = []
 
     def start_worker(*args, **kwargs):
@@ -936,31 +1510,33 @@ def test_gui_builds_three_treatment_refinement(tmp_path, monkeypatch):
                 time.sleep(0.02)
             assert not gui.busy
 
+        gui.block_size_var.set("3")
         gui._build_review()
         wait_until_ready()
         assert len(gui.candidate_rows) == 42
-        gui.block_size_var.set("3")
+        gui.block_size_var.set("4")
         gui._confirm_review_parameters()
         wait_until_ready()
         assert catalog.get_design(gui.design_id)["k"] == 3
-        assert len(gui.candidate_rows) == 42
         for row in gui.candidate_rows[:7]:
             row["outcome"] = "good"
         gui._update_refinement_controls()
-        gui.block_size_var.set("3")
         gui._confirm_review_parameters()
         wait_until_ready()
 
         assert gui.level == 2
-        assert len(gui.candidate_rows) == 42
-        assert catalog.get_design(gui.design_id)["k"] == 3
-        assert "joins 3 whole" in gui.design_preview.get("1.0", "end")
-        gui.block_size_var.set("4")
-        gui._confirm_review_parameters()
-        wait_until_ready()
-        assert gui.level == 2
-        assert catalog.get_design(gui.design_id)["k"] == 4
         assert len(gui.candidate_rows) == 168
+        assert catalog.get_design(gui.design_id)["k"] == 4
+        assert "joins 4 whole" in gui.design_preview.get("1.0", "end")
+        for row in gui.candidate_rows[:7]:
+            row["outcome"] = "good"
+        gui._update_refinement_controls()
+        gui.block_size_var.set("3")
+        gui.refine_button.invoke()
+        wait_until_ready()
+        assert gui.level == 3
+        assert catalog.get_design(gui.design_id)["k"] == 3
+        assert len(gui.candidate_rows) == 42
     finally:
         root.destroy()
 
@@ -1285,6 +1861,8 @@ def test_sequence_preview_render_uses_candidate_renderer():
     events = []
 
     class FakeRenderer:
+        last_work_seconds = 3
+
         def render_candidate(self, candidate_id, ordered_clip_ids):
             assert candidate_id == "candidate-1"
             assert ordered_clip_ids == ["segment-1"]
@@ -1298,14 +1876,15 @@ def test_sequence_preview_render_uses_candidate_renderer():
     )
 
     assert events[0]["kind"] == "stage"
-    assert events[1] == {
-        "kind": "sequence_preview_ready",
-        "path": "proxy.m4a",
-        "candidate_id": "candidate-1",
-    }
+    assert events[1]["kind"] == "sequence_preview_ready"
+    assert events[1]["path"] == "proxy.m4a"
+    assert events[1]["candidate_id"] == "candidate-1"
+    assert events[1]["media_type"] == "audio"
+    assert events[1]["work_seconds"] == 3
+    assert events[1]["render_seconds"] >= 0
 
 
-def test_finished_winner_is_available_for_direct_playback():
+def test_finished_winner_remains_available_through_finish():
     gui = MediaPlanGUI.__new__(MediaPlanGUI)
     gui.busy = True
     gui.progress = FakeProgress()
@@ -1314,7 +1893,6 @@ def test_finished_winner_is_available_for_direct_playback():
     gui.analyze_button = FakeButton()
     gui.confirm_button = FakeButton()
     gui.finish_button = FakeButton()
-    gui.play_final_button = FakeButton()
     gui.refine_button = FakeButton()
     gui.closing = False
     gui.plan_id = "plan-1"
@@ -1340,10 +1918,43 @@ def test_finished_winner_is_available_for_direct_playback():
     assert gui.candidates["candidate-final"]["ordered_clip_ids"] == [
         "segment-1", "segment-2",
     ]
-    assert gui.play_final_button.state == "normal"
+    assert gui.finish_button.state == "normal"
+    assert gui._winning_candidate_ids() == ["candidate-final"]
 
 
-def test_sequence_preview_ready_starts_embedded_playback():
+def test_finish_as_collection_opens_the_terminal_winner(monkeypatch):
+    import bibd_media.gui as gui_module
+
+    class FakeCatalog:
+        def __init__(self, _database):
+            pass
+
+        def get_beat_grid_plan(self, _plan_id):
+            return {}
+
+    monkeypatch.setattr(gui_module, "Catalog", FakeCatalog)
+    monkeypatch.setattr(gui_module, "_candidate_label", lambda *_args: "Final")
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.database = "catalog.sqlite"
+    gui.plan_id = "plan"
+    gui.final_candidate_id = "winner"
+    gui.candidates = {"winner": {"ordered_clip_ids": ["one", "two"]}}
+    gui.status_var = FakeVariable()
+    gui._update_refinement_controls = lambda: None
+    opened = []
+    gui._open_sequence_preview = lambda *args: opened.append(args)
+    destroyed = []
+    dialog = type("Dialog", (), {"destroy": lambda self: destroyed.append(True)})()
+
+    gui._finish_as_collection(dialog)
+
+    assert destroyed == [True]
+    assert opened[0][2] == [{"candidate_id": "winner", "label": "Final"}]
+    assert gui.workflow_finished and gui.collection_finalized
+
+
+@pytest.mark.parametrize("video_output", [False, True])
+def test_sequence_preview_ready_starts_embedded_playback(video_output):
     gui = MediaPlanGUI.__new__(MediaPlanGUI)
     gui.busy = True
     gui.progress = FakeProgress()
@@ -1361,13 +1972,15 @@ def test_sequence_preview_ready_starts_embedded_playback():
         "window": FakeWindow(),
         "table": context_table,
         "surface": surface,
+        "video_output": video_output,
         "status_var": status_var,
         "play_button": play_button,
     }
     played = []
-    gui._play_path = lambda *args: played.append(args)
+    gui._play_path = lambda *args, **kwargs: played.append((args, kwargs))
     gui._update_refinement_controls = lambda: None
     gui._update_bpm_controls = lambda: None
+    gui._schedule_wait_estimates = lambda: None
 
     gui._handle_event({
         "kind": "sequence_preview_ready",
@@ -1375,12 +1988,12 @@ def test_sequence_preview_ready_starts_embedded_playback():
         "candidate_id": "candidate-final",
     })
 
-    assert played == [(
+    assert played == [((
         "final-preview.mp4",
         surface,
         status_var,
         "Cannot play sequence preview",
-    )]
+    ), {"video_output": video_output})]
     assert context_table._state == ["!disabled"]
     assert play_button.state == "normal"
 
@@ -1407,6 +2020,7 @@ def test_candidate_ready_autoplays_and_enables_positive_review_controls():
     gui.active_rendered = None
     played = []
     gui._play_current = lambda: played.append(True)
+    gui._schedule_wait_estimates = lambda: None
 
     gui._handle_event({
         "kind": "candidate_ready",
@@ -1419,6 +2033,27 @@ def test_candidate_ready_autoplays_and_enables_positive_review_controls():
     assert gui.play_current_button.state == "normal"
     assert gui.good_button.state == "normal"
     assert gui.analyze_button.state == "normal"
+
+
+def test_audio_player_is_created_without_a_video_window(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    player = FakePlayer()
+    instance = SimpleNamespace(media_player_new=lambda: player)
+    vlc = SimpleNamespace(Instance=lambda *_args: instance, VLCException=RuntimeError)
+    monkeypatch.setitem(sys.modules, "vlc", vlc)
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.vlc_player = None
+    gui.vlc_instance = None
+    gui.vlc_surface = None
+    gui.vlc_video_output = None
+    owner = object()
+
+    assert gui._ensure_vlc_player(owner, video_output=False) is player
+    assert gui.vlc_surface is owner
+    assert gui.vlc_video_output is False
+    assert gui._ensure_vlc_player(owner, video_output=False) is player
 
 
 def test_missing_vlc_runtime_has_a_specific_install_instruction(monkeypatch):

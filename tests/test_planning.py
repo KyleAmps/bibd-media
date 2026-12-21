@@ -220,11 +220,15 @@ def test_refinement_checks_storage_before_persisting_treatments(tmp_path, monkey
 
 
 @pytest.mark.parametrize("media_type", ["audio", "video"])
-def test_selected_segments_render_real_variable_length_sequences(tmp_path, media_type):
+def test_selected_segments_render_real_variable_length_sequences(
+    tmp_path, media_type, monkeypatch,
+):
     import shutil
     import subprocess
 
     from bibd_media.ffmpeg import probe_media
+    from bibd_media import memory
+    from bibd_media.gui import _candidate_rows
 
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("render integration requires ffmpeg and ffprobe")
@@ -257,15 +261,36 @@ def test_selected_segments_render_real_variable_length_sequences(tmp_path, media
         catalog, [media], media_type, 120, selections, proxy_path=tmp_path,
     )
     candidate = catalog.list_candidates(plan["design_id"])[0]
+    _, review_rows = _candidate_rows(
+        catalog, plan["design_id"], catalog.get_beat_grid_plan(plan["plan_id"])
+    )
+    review_row = next(
+        row for row in review_rows if row["candidate_id"] == candidate["candidate_id"]
+    )
     segments = catalog.get_virtual_segments(candidate["ordered_clip_ids"])
     expected_duration = sum(segment["duration_seconds"] for segment in segments)
     renderer = VirtualSegmentRenderer(
         catalog, tmp_path / "proxies", media_type, width=160, height=90,
-        minimum_free_ram_mb=0, minimum_free_disk_gb=0,
+        minimum_free_ram_mb=0, minimum_free_disk_gb=10,
     )
+    monkeypatch.setattr(memory, "free_ram_mb", lambda: 994)
+    monkeypatch.setattr(memory, "free_disk_gb", lambda _path: 20)
+    assert renderer.candidate_work_seconds(
+        candidate["candidate_id"], candidate["ordered_clip_ids"]
+    ) == pytest.approx(2 * expected_duration)
+    assert renderer.candidate_work_seconds_from_segments(
+        candidate["candidate_id"], review_row["segments"]
+    ) == pytest.approx(2 * expected_duration)
     output = renderer.render_candidate(
         candidate["candidate_id"], candidate["ordered_clip_ids"]
     )
+    assert renderer.last_work_seconds == pytest.approx(2 * expected_duration)
+    assert renderer.candidate_work_seconds(
+        candidate["candidate_id"], candidate["ordered_clip_ids"]
+    ) == 0
+    assert renderer.candidate_work_seconds_from_segments(
+        candidate["candidate_id"], review_row["segments"]
+    ) == 0
     assert probe_media(output)["duration_seconds"] == pytest.approx(
         expected_duration, abs=0.25
     )
