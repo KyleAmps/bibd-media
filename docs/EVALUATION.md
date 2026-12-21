@@ -2,13 +2,15 @@
 
 ## Current validation status
 
-The latest full Python test run reported **133 passed**. It covers BIBD
+The latest full Python test run reported **170 passed, 1 skipped** because
+Tk was unavailable during that test; the skipped test passed separately.
+It covers BIBD
 parameter/block checks, projective planes PG(2,2) through PG(2,5), ordering
 modes, comparison scheduling and ratings, catalog persistence, resource
 guards, synthetic FFmpeg fixtures, GUI behavior, and the CLI.
 
 Focused iterative-review tests verify that distinct good sequences become
-treatments in a valid pairwise BIBD, candidates expand into concatenated
+treatments in a supported BIBD, candidates expand into concatenated
 parent sequences, the lazy renderer encodes the underlying media segments,
 the final two-parent stage includes both orders when enabled, and one
 remaining winner completes a sequence. GUI tests cover winner deduplication

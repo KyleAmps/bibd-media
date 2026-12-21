@@ -4,7 +4,7 @@ from itertools import combinations
 import math
 import uuid
 
-from bibd_media.bibd import validate_blocks
+from bibd_media.bibd import generate_projective_plane, validate_blocks
 from bibd_media.design import iter_candidates
 from bibd_media.memory import assert_proxy_storage_budget
 from bibd_media.ordering import (
@@ -28,12 +28,99 @@ def _pairwise_support(treatment_count):
     return {"parameters": parameters, "blocks": blocks}
 
 
+def supported_block_sizes(treatment_count):
+    """Return block sizes backed by small, validated design families."""
+    sizes = {2} if treatment_count >= 3 else set()
+    if 4 <= treatment_count <= 6:
+        sizes.add(treatment_count - 1)
+    if 5 <= treatment_count <= 7:
+        sizes.add(treatment_count - 2)
+    if treatment_count == 6:
+        sizes.add(3)
+    if treatment_count == 7:
+        sizes.update((3, 4))
+    elif treatment_count == 13:
+        sizes.add(4)
+    elif treatment_count == 21:
+        sizes.add(5)
+    return tuple(sorted(sizes))
+
+
+def selected_design_parameters(treatment_count, block_size):
+    if (
+        not isinstance(block_size, int) or isinstance(block_size, bool)
+        or block_size not in supported_block_sizes(treatment_count)
+    ):
+        raise ValueError(
+            "no supported design for v={} and k={}; supported k: {}".format(
+                treatment_count, block_size,
+                ", ".join(map(str, supported_block_sizes(treatment_count))) or "none",
+            )
+        )
+    if block_size == 2:
+        return {
+            "v": treatment_count, "b": treatment_count * (treatment_count - 1) // 2,
+            "r": treatment_count - 1, "k": 2, "lambda": 1,
+        }
+    if (treatment_count, block_size) == (6, 3):
+        return {"v": 6, "b": 10, "r": 5, "k": 3, "lambda": 2}
+    if block_size == treatment_count - 2:
+        return {
+            "v": treatment_count, "b": treatment_count * (treatment_count - 1) // 2,
+            "r": (treatment_count - 1) * (treatment_count - 2) // 2,
+            "k": block_size,
+            "lambda": (treatment_count - 2) * (treatment_count - 3) // 2,
+        }
+    return {
+        "v": treatment_count, "b": treatment_count, "r": block_size,
+        "k": block_size,
+        "lambda": block_size - 1 if treatment_count == block_size + 1
+        else 2 if (treatment_count, block_size) == (7, 4) else 1,
+    }
+
+
+def _selected_support(treatment_count, block_size):
+    expected = selected_design_parameters(treatment_count, block_size)
+    if block_size == 2:
+        return _pairwise_support(treatment_count)
+    if (treatment_count, block_size) == (6, 3):
+        blocks = [
+            [5, index, (index + 1) % 5] for index in range(5)
+        ] + [
+            [index, (index + 1) % 5, (index + 3) % 5] for index in range(5)
+        ]
+    elif block_size == treatment_count - 2:
+        blocks = [
+            [point for point in range(treatment_count) if point not in omitted]
+            for omitted in combinations(range(treatment_count), 2)
+        ]
+    elif treatment_count == block_size + 1:
+        blocks = [
+            [point for point in range(treatment_count) if point != omitted]
+            for omitted in range(treatment_count)
+        ]
+    else:
+        order = {7: 2, 13: 3, 21: 4}[treatment_count]
+        blocks = generate_projective_plane(order)["blocks"]
+        if (treatment_count, block_size) == (7, 4):
+            blocks = [
+                [point for point in range(treatment_count) if point not in block]
+                for block in blocks
+            ]
+    parameters = validate_blocks(
+        treatment_count, block_size, expected["lambda"], blocks
+    )["parameters"]
+    if parameters != expected:
+        raise ValueError("constructed design does not match expected parameters")
+    return {"parameters": parameters, "blocks": blocks}
+
+
 def create_selected_segment_design(
     catalog, media_files, media_type, bpm, selections,
     ordering_mode="fixed", detected_bpm=None, detection_score=None,
-    proxy_path="data/proxies",
+    proxy_path="data/proxies", block_size=2,
 ):
-    """Persist user-selected windows and build their complete-pair design."""
+    """Persist user-selected windows and build a supported BIBD."""
     segment_duration_seconds(bpm, 1, 4)
     if len(selections) < 3:
         raise ValueError("select at least three segments for a BIBD")
@@ -68,15 +155,16 @@ def create_selected_segment_design(
         })
 
     count = len(segments)
-    orderings = list(generate_orderings(2, mode=ordering_mode))
-    resolution = count * (count - 1) // 2 * len(orderings)
+    parameters = selected_design_parameters(count, block_size)
+    orderings = list(generate_orderings(block_size, mode=ordering_mode))
+    resolution = parameters["b"] * len(orderings)
     durations = sorted(
         (segment["duration_seconds"] for segment in segments), reverse=True
     )
     storage_estimate = assert_proxy_storage_budget(
-        proxy_path, resolution, media_type, durations[0] + durations[1]
+        proxy_path, resolution, media_type, sum(durations[:block_size])
     )
-    support = _pairwise_support(count)
+    support = _selected_support(count, block_size)
     selected_ids = [segment["segment_id"] for segment in segments]
     catalog.create_beat_grid_plan(
         media_type=media_type, bpm=bpm, subdivisions_per_beat=1,
@@ -112,7 +200,9 @@ def create_selected_segment_design(
     return {
         "plan_id": plan_id, "design_id": design_id,
         "parameters": support["parameters"],
-        "support_design": "complete-pair BIBD",
+        "support_design": (
+            "complete-pair BIBD" if block_size == 2 else "validated BIBD"
+        ),
         "selected_segment_count": count,
         "candidate_count": resolution, "candidate_review_count": resolution,
         "order_mode": ordering_mode, "ordered_pair_coverage": coverage,
@@ -276,9 +366,17 @@ def create_sequence_refinement_design(
     parent_design_id,
     winning_candidate_ids,
     ordering_mode="fixed",
+    block_size=2,
+    proxy_path="data/proxies",
 ):
     """Build the next BIBD from distinct sequences marked good."""
-    plan = catalog.get_beat_grid_plan(plan_id)["plan"]
+    if (
+        not isinstance(block_size, int) or isinstance(block_size, bool)
+        or not 2 <= block_size <= 5
+    ):
+        raise ValueError("block size k must be an integer from 2 to 5")
+    plan_details = catalog.get_beat_grid_plan(plan_id)
+    plan = plan_details["plan"]
     if catalog.get_design_segment_plan(parent_design_id) != plan_id:
         raise ValueError("the parent design does not belong to this plan")
     candidates = {
@@ -322,6 +420,38 @@ def create_sequence_refinement_design(
             "final_candidate": unique_sequences[0],
         }
 
+    terminal = len(unique_sequences) == 2
+    if terminal:
+        if block_size != 2:
+            raise ValueError("the final two-parent stage requires k=2")
+        parameters = {"v": 2, "b": 1, "r": 1, "k": 2, "lambda": 1}
+    else:
+        parameters = selected_design_parameters(len(unique_sequences), block_size)
+    orderings = list(generate_orderings(block_size, mode=ordering_mode))
+    resolution = parameters["b"] * len(orderings)
+    expanded = catalog.expand_virtual_sequences(
+        [candidate["ordered_clip_ids"] for candidate in unique_sequences],
+        plan_id=plan_id,
+    )
+    durations = {
+        segment["segment_id"]: segment["duration_seconds"]
+        for segment in plan_details["segments"]
+    }
+    parent_durations = sorted(
+        (sum(durations[segment_id] for segment_id in sequence)
+         for sequence in expanded),
+        reverse=True,
+    )
+    assert_proxy_storage_budget(
+        proxy_path, resolution, plan["media_type"],
+        sum(parent_durations[:block_size]),
+    )
+    support = (
+        {"parameters": parameters, "blocks": [[0, 1]]}
+        if terminal else _selected_support(len(unique_sequences), block_size)
+    )
+    blocks = support["blocks"]
+
     parent_treatments = [
         {
             "treatment_id": "sequence-" + uuid.uuid4().hex,
@@ -361,18 +491,6 @@ def create_sequence_refinement_design(
         }
 
     design_id = uuid.uuid4().hex
-    terminal = len(parent_treatment_ids) == 2
-    support = (
-        {
-            "parameters": {"v": 2, "b": 1, "r": 1, "k": 2, "lambda": 1},
-            "blocks": [[0, 1]],
-        }
-        if terminal else _pairwise_support(len(parent_treatment_ids))
-    )
-    blocks = support["blocks"]
-    parameters = support["parameters"]
-    orderings = list(generate_orderings(2, mode=ordering_mode))
-    resolution = len(blocks) * len(orderings)
     review_budget = 3 * resolution
 
     def candidate_stream():

@@ -13,14 +13,15 @@ cover planning and lazy rendering; real-media GUI playback remains unverified.
 The GUI detects one project media type, then lets the user select any number
 of independently sized windows on audio waveforms or video thumbnail timelines.
 Whole-beat snapping and free resizing are available. At least three selected
-windows define v; the review uses a complete-pair BIBD with k=2 and lambda=1.
+windows define v; Review shows supported k values up to 5 and builds a
+validated BIBD for the chosen value.
 Candidate rows use source numbers and minute/second boundaries, and unselected
 sources are omitted from the displayed inventory. Every iterative candidate
-joins two whole parent sequences, doubling their original segment count, not
-necessarily their duration. The GUI has one row per candidate and keeps only candidates explicitly
+joins k whole parent sequences, with k selected again for each level.
+The GUI has one row per candidate and keeps only candidates explicitly
 marked good; the CLI comparison workflow remains independent. With fewer than
-10 source files, both orders of each treatment pair are included at every
-level; otherwise the GUI keeps fixed order.
+10 source files, all permutations are included for k <= 4 and cyclic shifts
+for k=5; otherwise the GUI keeps fixed order.
 
 ## Milestones
 
@@ -37,9 +38,9 @@ level; otherwise the GUI keeps fixed order.
 5. **On-demand GUI review** — encode only the selected candidate, play it in
    the embedded player, and persist only explicit good judgments. Unmarked
    candidates are excluded. The separate CLI retains A/B review and ranking.
-6. **Iterative sequence growth** — build each next pairwise BIBD from distinct
-   ordered sequences marked good, joining two full parent sequences per
-   candidate while retaining the original project BPM. When both orders
+6. **Iterative sequence growth** — build each next supported BIBD from distinct
+   ordered sequences marked good, joining the selected k full parent sequences
+   per candidate while retaining the original project BPM. When both orders
    are enabled and two parents remain, review both orders in a terminal
    two-parent stage, which is not a BIBD. Otherwise join them in fixed order.
 7. **Finish review** — show good sequences as an in-memory collection or exit

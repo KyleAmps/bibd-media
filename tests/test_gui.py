@@ -7,6 +7,7 @@ from bibd_media.gui import (
     MediaPlanGUI,
     _candidate_page,
     _elapsed_label,
+    _ordering_for,
     _sequence_label,
     _source_inventory_lines,
     _source_numbers,
@@ -118,6 +119,89 @@ class FakeVLCInstance:
 class FakeWindow:
     def winfo_exists(self):
         return True
+
+
+def test_review_controls_remain_visible_and_usable_when_resizing(monkeypatch):
+    import tkinter as tk
+
+    calls = []
+    methods = {
+        "_play_current": "play",
+        "_pause_playback": "pause",
+        "_stop_playback": "stop",
+        "_record_candidate_good": "good",
+    }
+    for method, name in methods.items():
+        monkeypatch.setattr(
+            MediaPlanGUI, method, lambda self, action=name: calls.append(action)
+        )
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    try:
+        gui = MediaPlanGUI(root)
+        root.geometry("820x620")
+        gui.notebook.tab(gui.review_tab, state="normal")
+        gui.notebook.select(gui.review_tab)
+        gui.page_label.configure(text="Page 12 of 123 — sequences 1101–1200 of 12300")
+        root.update()
+
+        buttons = [
+            gui.play_current_button, gui.pause_button, gui.stop_button,
+            gui.good_button, gui.refine_button, gui.finish_button,
+            gui.play_final_button, gui.previous_page_button, gui.next_page_button,
+        ]
+
+        def assert_buttons_visible():
+            left = gui.review_tab.winfo_rootx()
+            top = gui.review_tab.winfo_rooty()
+            right = left + gui.review_tab.winfo_width()
+            bottom = top + gui.review_tab.winfo_height()
+            for button in buttons:
+                assert button.winfo_ismapped()
+                assert button.winfo_width() >= button.winfo_reqwidth()
+                assert button.winfo_height() >= button.winfo_reqheight()
+                assert left <= button.winfo_rootx()
+                assert top <= button.winfo_rooty()
+                assert button.winfo_rootx() + button.winfo_width() <= right
+                assert button.winfo_rooty() + button.winfo_height() <= bottom
+                parent = button.master
+                while parent != gui.review_tab:
+                    assert button.winfo_rootx() + button.winfo_width() <= (
+                        parent.winfo_rootx() + parent.winfo_width()
+                    )
+                    assert button.winfo_rooty() + button.winfo_height() <= (
+                        parent.winfo_rooty() + parent.winfo_height()
+                    )
+                    parent = parent.master
+
+        assert_buttons_visible()
+        gui.review_split.sash_place(0, 280, 0)
+        root.update()
+        small_table = gui.table.winfo_width()
+        large_player = gui.player_surface.winfo_width()
+        gui.review_split.sash_place(0, 450, 0)
+        root.update()
+        assert gui.table.winfo_width() > small_table
+        assert gui.player_surface.winfo_width() < large_player
+        assert_buttons_visible()
+        for position in (0, 10000):
+            gui.review_split.sash_place(0, position, 0)
+            root.update()
+            assert gui.table.winfo_width() > 0
+            assert gui.player_surface.winfo_width() > 0
+            assert_buttons_visible()
+
+        root.geometry("1060x760")
+        root.update()
+        assert_buttons_visible()
+        for button in buttons[:4]:
+            button.configure(state="normal")
+            button.invoke()
+        assert calls == ["play", "pause", "stop", "good"]
+    finally:
+        root.destroy()
 
 
 def test_elapsed_label_uses_minute_and_second_units():
@@ -306,6 +390,9 @@ def test_refine_uses_good_winners_without_requiring_ffmpeg():
     gui.level = 2
     gui.ordering_var = FakeVariable()
     gui.ordering_var.set("fixed")
+    gui.block_size_var = FakeVariable()
+    gui.block_size_var.set("2")
+    gui.editor_sources = [None] * 10
     gui.final_candidate_id = None
     gui.candidates = {
         "candidate-a": {"ordered_clip_ids": ["seg-a", "seg-b"]},
@@ -323,9 +410,70 @@ def test_refine_uses_good_winners_without_requiring_ffmpeg():
 
     args, kwargs = calls[0]
     assert args[1:] == (
-        "plan", "design", ["candidate-a"], "fixed", 3,
+        "plan", "design", ["candidate-a"], "fixed", 3, 2,
     )
     assert kwargs == {"require_ffmpeg": False}
+
+
+@pytest.mark.parametrize(
+    "source_count,k,expected",
+    [(9, 2, "all_permutations"), (9, 3, "all_permutations"),
+     (9, 4, "all_permutations"), (9, 5, "cyclic"), (10, 5, "fixed")],
+)
+def test_ordering_obeys_existing_permutation_limits(source_count, k, expected):
+    assert _ordering_for(source_count, k) == expected
+
+
+def test_review_k_entry_validates_enter_for_each_level():
+    import tkinter as tk
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    root.withdraw()
+    try:
+        gui = MediaPlanGUI(root)
+        gui.editor_sources = [{"media_id": "one"}]
+        gui.confirmed_selections = [{} for _ in range(7)]
+        calls = []
+        gui._build_review = lambda: calls.append("initial")
+        gui._refine_from_good = lambda: calls.append("refine")
+        assert gui.block_size_entry.bind("<Return>")
+        for invalid in ("", "1", "6", "3.2", "x", "!"):
+            gui.block_size_var.set(invalid)
+            assert str(gui.build_review_button["state"]) == "disabled"
+            assert gui._confirm_review_parameters() == "break"
+        assert not calls
+        assert "supported k: 2, 3, 4, 5" in gui.review_parameters_var.get()
+        gui.block_size_var.set("5")
+        assert "105 candidates (cyclic)" in gui.review_parameters_var.get()
+
+        gui.block_size_var.set("3")
+        assert str(gui.build_review_button["state"]) == "normal"
+        gui._confirm_review_parameters()
+        assert calls == ["initial"]
+
+        gui.plan_id = "plan"
+        gui.candidate_rows = [
+            {"candidate_id": str(index), "outcome": "good"}
+            for index in range(7)
+        ]
+        gui.candidates = {
+            str(index): {"ordered_clip_ids": [str(index)]}
+            for index in range(7)
+        }
+        gui.block_size_var.set("4")
+        assert "lambda=2" in gui.review_parameters_var.get()
+        gui._confirm_review_parameters()
+        assert calls == ["initial", "refine"]
+        gui.candidate_rows.append({"candidate_id": "extra", "outcome": "good"})
+        gui.candidates["extra"] = {"ordered_clip_ids": ["extra"]}
+        gui.block_size_var.set("3")
+        gui._confirm_review_parameters()
+        assert calls == ["initial", "refine"]
+    finally:
+        root.destroy()
 
 
 def test_render_progress_is_numeric_and_visible():
@@ -388,6 +536,61 @@ def test_current_sequence_plays_in_embedded_player():
         ("play",),
     ]
     assert gui.player_status_var.value == "Playing the embedded sequence preview."
+
+
+def test_selected_editor_segment_uses_bounded_audio_playback():
+    class Media:
+        def __init__(self):
+            self.options = []
+
+        def add_option(self, option):
+            self.options.append(option)
+
+    class Player(FakePlayer):
+        def stop(self):
+            self.calls.append(("stop",))
+
+    class Instance:
+        def media_new(self, path):
+            self.path = path
+            return media
+
+    media = Media()
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.segment_editor = type("Editor", (), {"playback_status": FakeVariable()})()
+    gui.vlc_surface = gui.segment_editor
+    gui.vlc_player = Player()
+    gui.vlc_module = None
+    gui.vlc_instance = Instance()
+
+    gui._preview_editor_segment(
+        {"path": "source.wav"},
+        {"start_seconds": 1.25, "end_seconds": 2.75},
+    )
+
+    assert media.options == [
+        ":no-video", ":start-time=1.250000000", ":stop-time=2.750000000",
+    ]
+    assert gui.vlc_instance.path == "source.wav"
+    assert gui.vlc_player.calls == [
+        ("stop",), ("media", media), ("mute", False), ("play",),
+    ]
+    assert "stops at the segment end" in gui.segment_editor.playback_status.value
+
+
+def test_leaving_edit_stops_only_editor_playback():
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.edit_tab = "edit"
+    gui.notebook = type("Notebook", (), {"select": lambda self: "review"})()
+    stopped = []
+    gui.segment_editor = type(
+        "Editor", (), {"_stop_preview": lambda self: stopped.append(True)}
+    )()
+    gui.vlc_surface = gui.segment_editor
+    gui._tab_changed()
+    gui.vlc_surface = object()
+    gui._tab_changed()
+    assert stopped == [True]
 
 
 def test_selected_collection_sequence_starts_lazy_render():
@@ -693,6 +896,75 @@ def test_replanning_replaces_review_with_a_new_first_level(
         root.destroy()
 
 
+def test_gui_builds_three_treatment_refinement(tmp_path, monkeypatch):
+    import time
+    import tkinter as tk
+
+    import bibd_media.gui as gui_module
+    from bibd_media.catalog import Catalog
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    root.withdraw()
+    try:
+        gui = MediaPlanGUI(root)
+        gui.database = tmp_path / "catalog.sqlite"
+        gui.proxy_folder = tmp_path / "proxies"
+        catalog = Catalog(gui.database)
+        source = tmp_path / "source.wav"
+        source.write_bytes(b"synthetic")
+        stat = source.stat()
+        media_id = catalog.add_media_file(
+            source, "audio", 40, stat.st_size, stat.st_mtime_ns
+        )
+        gui.editor_sources = [{"media_id": media_id}]
+        gui.editor_bpm = 120
+        gui.media_type_var.set("audio")
+        gui.confirmed_selections = [
+            {"media_id": media_id, "start_seconds": index, "end_seconds": index + 0.5}
+            for index in range(7)
+        ]
+        gui.notebook.tab(gui.review_tab, state="normal")
+        monkeypatch.setattr(gui_module, "missing_ffmpeg_tools", lambda: [])
+
+        def wait_until_ready():
+            deadline = time.monotonic() + 10
+            while gui.busy and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.02)
+            assert not gui.busy
+
+        gui._build_review()
+        wait_until_ready()
+        assert len(gui.candidate_rows) == 42
+        gui.block_size_var.set("3")
+        gui._confirm_review_parameters()
+        wait_until_ready()
+        assert catalog.get_design(gui.design_id)["k"] == 3
+        assert len(gui.candidate_rows) == 42
+        for row in gui.candidate_rows[:7]:
+            row["outcome"] = "good"
+        gui._update_refinement_controls()
+        gui.block_size_var.set("3")
+        gui._confirm_review_parameters()
+        wait_until_ready()
+
+        assert gui.level == 2
+        assert len(gui.candidate_rows) == 42
+        assert catalog.get_design(gui.design_id)["k"] == 3
+        assert "joins 3 whole" in gui.design_preview.get("1.0", "end")
+        gui.block_size_var.set("4")
+        gui._confirm_review_parameters()
+        wait_until_ready()
+        assert gui.level == 2
+        assert catalog.get_design(gui.design_id)["k"] == 4
+        assert len(gui.candidate_rows) == 168
+    finally:
+        root.destroy()
+
+
 def test_manual_plan_path_skips_bpm_detection(tmp_path, monkeypatch):
     import bibd_media.gui as gui_module
 
@@ -708,6 +980,144 @@ def test_manual_plan_path_skips_bpm_detection(tmp_path, monkeypatch):
     gui._analyze_sources(tmp_path, "auto", 120, 12)
     assert events[-1]["manual_bpm"] == 120
     assert events[-1]["detection"] is None
+
+
+def test_reaper_tempos_are_offered_without_audio_detection(tmp_path, monkeypatch):
+    import bibd_media.gui as gui_module
+
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    source = {
+        "media_id": "one", "path": str(tmp_path / "source.wav"),
+        "media_type": "audio",
+    }
+    (tmp_path / "session.rpp").write_text(
+        '<REAPER_PROJECT\n TEMPO 120 4 4\n <TEMPOENVEX\n'
+        ' PT 0 120 1\n PT 10 90 1\n >\n <TRACK\n <ITEM\n'
+        ' POSITION 3\n SOFFS 0.2\n PLAYRATE 1\n <SOURCE WAVE\n'
+        ' FILE "source.wav"\n >\n >\n >\n>\n', encoding="utf-8"
+    )
+    events = []
+    gui._emit = events.append
+    gui._ingest_sources = lambda *_args: ([source], [])
+    monkeypatch.setattr(
+        gui_module, "detect_bpm_from_first_sources",
+        lambda *_args, **_kwargs: pytest.fail("REAPER tempos should be used"),
+    )
+
+    gui._analyze_sources(tmp_path, "auto", None, 12)
+
+    result = events[-1]
+    assert result["kind"] == "bpm_confirmation"
+    assert result["detection"] == {"source": "reaper", "bpm": None}
+    assert result["reaper"]["markers"] == [
+        {"position": 0.0, "bpm": 120.0},
+        {"position": 10.0, "bpm": 90.0},
+    ]
+    gui._analyze_sources(tmp_path, "auto", 105.0, 12)
+    assert events[-1]["manual_bpm"] == 105.0
+    assert events[-1]["detection"] is None
+    assert "one" in events[-1]["reaper"]["alignments"]
+
+
+def test_reaper_tempo_outside_supported_range_requires_user_input(tmp_path):
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    source = {
+        "media_id": "one", "path": str(tmp_path / "source.wav"),
+        "media_type": "audio",
+    }
+    (tmp_path / "session.rpp").write_text(
+        "<REAPER_PROJECT\n TEMPO 300 4 4\n>\n", encoding="utf-8"
+    )
+    events = []
+    gui._emit = events.append
+    gui._ingest_sources = lambda *_args: ([source], [])
+    gui._analyze_sources(tmp_path, "auto", None, 12)
+    assert events[-1]["detection"]["bpm"] is None
+    assert events[-1]["reaper"]["markers"][0]["bpm"] == 300
+
+
+def test_selected_reaper_marker_aligns_each_source_with_item_offset():
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    gui.pending_reaper = {
+        "markers": [{"bpm": 120.0, "position": 4.0}],
+        "alignments": {
+            "one": {"position": 3.1, "offset": 0.2, "rate": 2.0},
+        },
+    }
+    gui.reaper_marker_entry = type("Marker", (), {"current": lambda self: 0})()
+    gui.segment_editor = type(
+        "Editor", (), {"set_sources": lambda self, sources, bpm: None}
+    )()
+    gui.notebook = type(
+        "Notebook", (), {"tab": lambda *args, **kwargs: None,
+                         "select": lambda *args: None}
+    )()
+    gui.edit_tab = object()
+    gui.media_type_var = FakeVariable()
+    gui._start_worker = lambda *args: None
+    gui._prepare_editor(
+        [{"media_id": "one"}, {"media_id": "unmatched"}], "audio", 120.0, None
+    )
+
+    source, unmatched = gui.editor_sources
+    assert source["snap_origin_seconds"] == pytest.approx(2.0)
+    assert source["snap_beat_seconds"] == pytest.approx(1.0)
+    assert "Not in REAPER" in unmatched["grid_note"]
+    gui._prepare_editor([{"media_id": "one"}], "audio", 100.0, None)
+    assert gui.editor_sources[0]["snap_origin_seconds"] == pytest.approx(-6.0)
+
+
+def test_gui_allows_choosing_reaper_marker_before_opening_editor(tmp_path):
+    import tkinter as tk
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    root.withdraw()
+    try:
+        gui = MediaPlanGUI(root)
+        gui._start_worker = lambda *args: None
+        gui.path_var.set(str(tmp_path))
+        source = {
+            "media_id": "one", "path": str(tmp_path / "source.wav"),
+            "media_type": "audio", "duration_seconds": 20,
+        }
+        gui._handle_event({
+            "kind": "bpm_confirmation", "sources": [source],
+            "manual_bpm": None, "detection": {"source": "reaper", "bpm": None},
+            "source_directory": str(tmp_path.resolve()), "media_type": "audio",
+            "reaper": {
+                "path": str(tmp_path / "project.rpp"),
+                "markers": [
+                    {"bpm": 120.0, "position": 0.0},
+                    {"bpm": 90.0, "position": 10.0},
+                ],
+                "alignments": {
+                    "one": {"position": 3.0, "offset": 0.2, "rate": 1.0},
+                },
+            },
+        })
+        assert gui.bpm_var.get() == ""
+        assert str(gui.notebook.tab(gui.edit_tab, "state")) == "disabled"
+        assert len(gui.reaper_marker_entry["values"]) == 2
+        gui.reaper_marker_entry.current(1)
+        gui._select_reaper_marker()
+        assert gui.bpm_var.get() == "90"
+        gui.bpm_var.set("100")
+        assert gui.reaper_marker_entry.current() == -1
+        assert "project time zero" in gui.bpm_note_var.get()
+        gui.reaper_marker_entry.current(1)
+        gui._select_reaper_marker()
+        gui._confirm_bpm()
+        assert str(gui.notebook.tab(gui.edit_tab, "state")) == "normal"
+        assert gui.segment_editor.sources["one"]["snap_origin_seconds"] == pytest.approx(7.2)
+        assert gui.segment_editor.sources["one"]["snap_beat_seconds"] == pytest.approx(2 / 3)
+        gui.path_var.set(str(tmp_path / "another-folder"))
+        assert gui.pending_reaper is None
+        assert str(gui.reaper_marker_entry["state"]) == "disabled"
+    finally:
+        root.destroy()
 
 
 def test_editor_rejects_mixed_audio_and_video_projects(tmp_path):

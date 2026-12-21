@@ -135,12 +135,19 @@ run without opening console windows.
 
 The GUI has three tabs. On **1. Plan**, enter or browse to a directory of
 project media and select **Scan folder / detect BPM**.
-The program examines every registered media file when there are at most 20,
-or the first 20 (in path order) when there are more. Files without audio are
-reported but cannot be analyzed. Audio and video are detected automatically;
-a project must contain only one of those types. After scanning, the GUI opens
-the editor with the most common group of reliable BPM estimates. It shows the
-estimate and an agreement confidence; estimates can be edited.
+If the folder contains one REAPER `.rpp` project, the scan reads its tempo
+markers instead. When it contains multiple tempos, choose a marker from
+**REAPER tempo marker** or enter a BPM and confirm. A single tempo is selected
+automatically. Multiple `.rpp` files in the folder must be resolved by keeping
+only the desired project there.
+
+Without a REAPER project, the program examines every registered media file
+when there are at most 20, or the first 20 (in path order) when there are more.
+Files without audio are reported but cannot be analyzed. Audio and video are
+detected automatically; a project must contain only one of those types. For
+an audio-based detection, the GUI opens the editor with the most common group
+of reliable BPM estimates. It shows the estimate and an agreement confidence;
+estimates can be edited.
 Alternatively, enter BPM manually and select **Confirm BPM and edit
 segments**; the application registers sources without detection. Either action
 restarts editing and review. Existing decisions remain in the
@@ -150,21 +157,53 @@ is found after a scan, enter BPM manually and confirm.
 On **2. Edit**, each audio source has a low-resolution waveform, and each
 video source has a thumbnail timeline. Click a timeline to add a segment and
 drag its start or end marker to adjust it. Choose the initial length in whole
-beats (four by default); markers snap to whole beats from time zero. This grid
-does not identify the actual beat phase of a recording. Enable **Free resizing**
+beats (four by default). Without REAPER timing, markers snap to whole beats
+from source time zero; this does not identify the recording's actual beat
+phase. With a matching REAPER item, the grid uses its timeline position,
+source offset and play rate, choosing the earliest timeline occurrence of a
+repeated source. The chosen tempo marker is treated as a beat-grid anchor;
+the chosen BPM is applied uniformly and later tempo changes are **not**
+followed. A manually entered BPM without a matching selected marker uses
+project time zero as the anchor. The item alignment is extrapolated across the
+source, including parts outside the item. Unmatched files use source time zero
+and are identified in the editor. REAPER source sections, stretch markers and
+unsupported play rates in the first item are reported rather than silently
+misaligned. The preview uses the original source without REAPER effects or
+item speed processing. Enable **Free resizing**
 to place markers without snapping. Use **Add segment at next click** to add
 overlapping segments, and select a segment before removing it. Segment lengths
 may differ; the selected duration is shown in seconds, beats and bars (using
-four beats per bar). Very short rendered segments remain subject to audio sample
-and video frame timing. Confirm at least three segments to proceed.
+four beats per bar). Selecting a segment plays its audio from start to end;
+after resizing, it plays again with the updated boundaries. Use **Play selected
+segment** to replay it or **Stop preview** to stop. Playback also stops when
+leaving Edit. Video segments play their audio when an audio track is present.
+Very short rendered segments remain subject to audio sample and video frame
+timing. Confirm at least three segments to proceed.
 
-On **3. Review**, the selected segment count supplies \(v\); the displayed
-complete-pair design has \(k=2\), \(\lambda=1\), \(b=v(v-1)/2\), and
-\(r=v-1\). Confirm the parameters to build the candidate table. With fewer
-than 10 registered source files, both orders of each pair are included
-automatically at every level; otherwise fixed order is used. The table has its own
-scrollbars and is resizable alongside the player; a page contains up to 100
-candidate rows.
+On **3. Review**, the selected segment count supplies \(v\). Enter a supported
+block size \(k\) from 2 to 5 and press Enter or confirm the parameters to build
+the candidate table. Invalid entries do not start a build. The interface shows
+the supported values for the current number of treatments, and derives
+\(b\), \(r\), and \(\lambda\). Before marking any sequences good, changing
+\(k\) rebuilds the current level; after marking good sequences, it selects
+\(k\) for the next level. Available sizes are:
+
+| Treatments \(v\) | Supported \(k\) |
+|---|---|
+| 4 | 2, 3 |
+| 5 | 2, 3, 4 |
+| 6 or 7 | 2, 3, 4, 5 |
+| 13 | 2, 4 |
+| 21 | 2, 5 |
+| Any other \(v \ge 3\) | 2 |
+
+These are supported small constructions, not a claim that other BIBDs do not
+exist. Change the number of segments to access a different supported \(k\).
+With fewer than 10 registered source files, all permutations are included for
+\(k \le 4\), and cyclic shifts for \(k=5\); otherwise fixed order is used.
+The table has its own scrollbars; drag the divider between it and the player
+to resize them. Playback and review buttons remain below both panels. A page
+contains up to 100 candidate rows.
 
 Each row is one sequence candidate. Selecting a row lazily renders and
 automatically plays that sequence in the embedded VLC panel. Use **Play
@@ -173,7 +212,8 @@ current media**, **Pause / resume**, and **Stop** to control playback. Select
 action: leaving a candidate unmarked excludes it from refinement. Positive
 decisions are saved to the local SQLite catalog immediately, and previously
 marked candidates remain marked when revisited. Selecting another row replaces
-the current preview.
+the current preview. Playback and Good controls are enabled when the selected
+sequence is ready; Good is disabled again once that sequence is marked.
 During rendering, the status line and progress bar show the current segment or
 assembly stage, percentage, output-media seconds processed versus estimated
 total work, and elapsed wall time. The percentage is based on encoded media
@@ -183,19 +223,14 @@ separately, and the diagnostic distinguishes segment encoding from candidate
 assembly.
 The GUI never runs Bradley-Terry, Elo, or any other ranking.
 
-After marking winners, choose **Build next level from good sequences** to
-replace the candidate table with a new pairwise BIBD over the distinct
-winning ordered sequences. Each new candidate joins two complete parent
-sequences, so the number of original segments doubles at each level, though
-durations need not double when selected segments have different lengths.
-Repeated wins for the same ordered sequence count once. With
-\(m\) good parent sequences and \(m \ge 3\), the pairwise BIBD creates
-\(\binom{m}{2}\) candidates in fixed-order mode or twice that many when
-both orders are enabled. For example, 20 parents produce 190 or 380 review
-rows respectively. When two parents remain, fixed-order mode joins them
-directly; both-orders mode offers two more rows, one per order. That final
-two-parent stage is not a BIBD. Directed-pair coverage is measured and shown
-in the design preview; fixed order does not imply balanced direction coverage.
+After marking winners, the interface shows supported \(k\) values for the
+number of distinct good sequences. Choose \(k\) again and press Enter or
+**Build next level from good sequences**. Each new candidate joins \(k\)
+complete parent sequences. Repeated wins for the same ordered sequence count
+once, and durations can differ. When two parents remain, fixed-order mode
+joins them directly; both-orders mode offers two more rows, one per order.
+That final two-parent stage is not a BIBD. Directed-pair coverage is measured
+and shown in the design preview; fixed order does not imply balanced coverage.
 
 **Finish / exit options** can be used at any level. **Finish as collection**
 shows the distinct good sequences in an in-memory preview. **Exit without
@@ -219,7 +254,7 @@ Tempo estimates can be half/double; check the estimate and confirm an edited
 value if needed. If none are usable, enter BPM manually. One project BPM is
 assumed for all selected sources.
 The CLI still supports projective-plane order \(q\) independently.
-Each iterative level joins two whole parent sequences. Review rows show one visible
+Each iterative level joins the chosen number of whole parent sequences. Review rows show one visible
 sequence label; each row can be marked good or left unmarked and excluded.
 Labels use source numbers and `MM:SS` start and end times, with fractional
 seconds when needed, without filenames. Only sources with selected segments appear in the source

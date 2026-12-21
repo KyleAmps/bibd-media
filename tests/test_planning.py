@@ -5,6 +5,7 @@ from bibd_media.planning import (
     create_beat_grid_design,
     create_selected_segment_design,
     create_sequence_refinement_design,
+    supported_block_sizes,
 )
 from bibd_media.virtual_render import VirtualSegmentRenderer
 
@@ -102,6 +103,120 @@ def test_selected_segments_reject_invalid_bounds(tmp_path, start, end):
     }
     with pytest.raises(ValueError, match="boundaries"):
         create_selected_segment_design(catalog, sources, "audio", 120, [selection] * 3)
+
+
+@pytest.mark.parametrize(
+    "v,k",
+    [(4, 3), (5, 3), (5, 4), (6, 3), (6, 4), (6, 5),
+     (7, 3), (7, 4), (7, 5), (13, 4), (21, 5)],
+)
+def test_selected_block_sizes_create_valid_bibds(tmp_path, v, k):
+    from bibd_media.bibd import validate_blocks
+
+    catalog = Catalog(tmp_path / "catalog.sqlite")
+    sources = _create_single_audio_source(catalog, tmp_path, 40)
+    selections = [
+        {
+            "media_id": sources[0]["media_id"],
+            "start_seconds": index, "end_seconds": index + 0.5,
+        }
+        for index in range(v)
+    ]
+    plan = create_selected_segment_design(
+        catalog, sources, "audio", 120, selections, block_size=k,
+        proxy_path=tmp_path,
+    )
+    saved = catalog.get_beat_grid_plan(plan["plan_id"])["segments"]
+    segment_indices = {
+        segment["segment_id"]: index for index, segment in enumerate(saved)
+    }
+    candidates = catalog.list_candidates(plan["design_id"])
+    blocks = [
+        [segment_indices[segment_id] for segment_id in item["ordered_clip_ids"]]
+        for item in candidates
+    ]
+    parameters = plan["parameters"]
+    assert parameters["v"] == v and parameters["k"] == k
+    assert validate_blocks(v, k, parameters["lambda"], blocks)["valid"]
+    assert k in supported_block_sizes(v)
+
+
+def test_unsupported_block_size_does_not_create_plan(tmp_path):
+    catalog = Catalog(tmp_path / "catalog.sqlite")
+    sources = _create_single_audio_source(catalog, tmp_path, 40)
+    selections = [
+        {
+            "media_id": sources[0]["media_id"],
+            "start_seconds": index, "end_seconds": index + 1,
+        }
+        for index in range(8)
+    ]
+    with pytest.raises(ValueError, match="no supported design"):
+        create_selected_segment_design(
+            catalog, sources, "audio", 120, selections, block_size=3,
+            proxy_path=tmp_path,
+        )
+    with catalog.connection() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM beat_grid_plans").fetchone()[0] == 0
+
+
+def test_refinement_can_choose_a_non_pairwise_bibd(tmp_path):
+    catalog = Catalog(tmp_path / "catalog.sqlite")
+    initial = _create_audio_plan(catalog, tmp_path)
+    parents = catalog.list_candidates(initial["design_id"])[:7]
+    level = create_sequence_refinement_design(
+        catalog, initial["plan_id"], initial["design_id"],
+        [item["candidate_id"] for item in parents],
+        block_size=3, proxy_path=tmp_path,
+    )
+    candidates = catalog.list_candidates(level["design_id"])
+    expanded = catalog.expand_virtual_sequences(
+        [item["ordered_clip_ids"] for item in candidates]
+    )
+    assert level["parameters"] == {"v": 7, "b": 7, "r": 3, "k": 3, "lambda": 1}
+    assert len(candidates) == 7
+    assert all(len(item["ordered_clip_ids"]) == 3 for item in candidates)
+    assert all(len(sequence) == 6 for sequence in expanded)
+
+
+def test_five_parent_refinement_uses_bounded_cyclic_ordering(tmp_path):
+    catalog = Catalog(tmp_path / "catalog.sqlite")
+    initial = _create_audio_plan(catalog, tmp_path)
+    parents = catalog.list_candidates(initial["design_id"])[:7]
+    level = create_sequence_refinement_design(
+        catalog, initial["plan_id"], initial["design_id"],
+        [item["candidate_id"] for item in parents],
+        block_size=5, ordering_mode="cyclic", proxy_path=tmp_path,
+    )
+    candidates = catalog.list_candidates(level["design_id"])
+    expanded = catalog.expand_virtual_sequences(
+        [item["ordered_clip_ids"] for item in candidates]
+    )
+    assert level["parameters"] == {"v": 7, "b": 21, "r": 15, "k": 5, "lambda": 10}
+    assert len(candidates) == 105
+    assert all(len(sequence) == 10 for sequence in expanded)
+
+
+def test_refinement_checks_storage_before_persisting_treatments(tmp_path, monkeypatch):
+    import bibd_media.planning as planning
+    from bibd_media.memory import ResourceGuardError
+
+    catalog = Catalog(tmp_path / "catalog.sqlite")
+    initial = _create_audio_plan(catalog, tmp_path)
+    parents = catalog.list_candidates(initial["design_id"])[:7]
+
+    def reject_budget(*_args, **_kwargs):
+        raise ResourceGuardError("storage budget exceeded")
+
+    monkeypatch.setattr(planning, "assert_proxy_storage_budget", reject_budget)
+    with pytest.raises(ResourceGuardError, match="storage budget"):
+        create_sequence_refinement_design(
+            catalog, initial["plan_id"], initial["design_id"],
+            [item["candidate_id"] for item in parents],
+            block_size=3, proxy_path=tmp_path,
+        )
+    with catalog.connection() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM sequence_treatments").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("media_type", ["audio", "video"])

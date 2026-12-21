@@ -11,14 +11,16 @@ class SegmentEditor(ttk.Frame):
     HEIGHT = 100
     MARGIN = 8
 
-    def __init__(self, parent, on_changed):
+    def __init__(self, parent, on_changed, on_preview):
         super().__init__(parent)
         self.on_changed = on_changed
+        self.on_preview = on_preview
         self.sources = {}
         self.selections = {}
         self.widgets = {}
         self.selected = None
         self.dragging = None
+        self.drag_changed = False
         self.adding = False
         self.bpm = None
         self.beats = tk.StringVar(value="4")
@@ -42,6 +44,22 @@ class SegmentEditor(ttk.Frame):
             self, text="Click a timeline to add a segment. Drag its start or "
             "end marker to adjust it; click a segment to select it.",
         ).pack(anchor="w", pady=5)
+        playback = ttk.Frame(self)
+        playback.pack(fill="x", pady=(0, 5))
+        self.play_button = ttk.Button(
+            playback, text="Play selected segment", command=self._play_selected,
+            state="disabled",
+        )
+        self.play_button.pack(side="left")
+        self.stop_button = ttk.Button(
+            playback, text="Stop preview", command=self._stop_preview,
+            state="disabled",
+        )
+        self.stop_button.pack(side="left", padx=5)
+        self.playback_status = tk.StringVar(value="Select a segment to hear it.")
+        ttk.Label(playback, textvariable=self.playback_status).pack(
+            side="left", padx=5
+        )
         outer = ttk.Frame(self)
         outer.pack(fill="both", expand=True)
         self.scroll = tk.Canvas(outer, highlightthickness=0)
@@ -67,13 +85,19 @@ class SegmentEditor(ttk.Frame):
         )
 
     def set_sources(self, sources, bpm):
+        self._stop_preview()
         for child in self.body.winfo_children():
             child.destroy()
         self.sources = {source["media_id"]: source for source in sources}
         self.selections = {source["media_id"]: [] for source in sources}
         self.widgets = {}
         self.selected = None
+        self.dragging = None
+        self.drag_changed = False
         self.adding = False
+        self.play_button.configure(state="disabled")
+        self.stop_button.configure(state="disabled")
+        self.playback_status.set("Select a segment to hear it.")
         self.bpm = float(bpm)
         for index, source in enumerate(sources, 1):
             media_id = source["media_id"]
@@ -114,9 +138,11 @@ class SegmentEditor(ttk.Frame):
             if kind == "video" else []
         )
         widget["status"].configure(
-            text="Duration {:.2f}s".format(
-                self.sources[media_id]["duration_seconds"]
-            )
+            text="Duration {:.2f}s{}".format(
+                self.sources[media_id]["duration_seconds"],
+                " — " + self.sources[media_id]["grid_note"]
+                if self.sources[media_id].get("grid_note") else "",
+            ),
         )
         self._draw(media_id)
 
@@ -134,13 +160,27 @@ class SegmentEditor(ttk.Frame):
             "duration_seconds"
         ]
 
-    def _snap(self, seconds):
+    def _grid(self, media_id):
+        source = self.sources[media_id]
+        return (
+            source.get("snap_origin_seconds", 0.0),
+            source.get("snap_beat_seconds", 60.0 / self.bpm),
+        )
+
+    def _snap(self, media_id, seconds):
         if self.free.get():
             return seconds
-        beat = 60.0 / self.bpm
-        return round(seconds / beat) * beat
+        origin, beat = self._grid(media_id)
+        duration = self.sources[media_id]["duration_seconds"]
+        first = math.ceil((0.0 - origin) / beat - 1e-10)
+        last = math.floor((duration - origin) / beat + 1e-10)
+        if first > last:
+            raise ValueError("No beat-grid point lies within this source.")
+        index = min(last, max(first, round((seconds - origin) / beat)))
+        return min(duration, max(0.0, origin + index * beat))
 
     def _press(self, media_id, x):
+        self.drag_changed = False
         windows = self.selections[media_id]
         for index in (() if self.adding else reversed(range(len(windows)))):
             window = windows[index]
@@ -152,6 +192,7 @@ class SegmentEditor(ttk.Frame):
                     "start" if abs(x - start) <= abs(x - end) else "end"
                 ) if min(abs(x - start), abs(x - end)) <= 6 else None
                 self._draw_all()
+                self._play_selected()
                 return
         try:
             beats = int(self.beats.get())
@@ -161,14 +202,18 @@ class SegmentEditor(ttk.Frame):
             messagebox.showerror("Invalid length", "Enter a positive number of beats.")
             return
         duration = self.sources[media_id]["duration_seconds"]
-        length = beats * 60.0 / self.bpm
+        length = beats * self._grid(media_id)[1]
         if not self.free.get() and length > duration:
             messagebox.showerror(
                 "Segment too long",
                 "Choose fewer beats for this source or enable free resizing.",
             )
             return
-        start = self._snap(self._time(media_id, x))
+        try:
+            start = self._snap(media_id, self._time(media_id, x))
+        except ValueError as error:
+            messagebox.showerror("Cannot snap segment", str(error))
+            return
         if start >= duration or (
             not self.free.get() and start + length > duration + 1e-9
         ):
@@ -186,6 +231,7 @@ class SegmentEditor(ttk.Frame):
         self.dragging = None
         self.on_changed()
         self._draw_all()
+        self._play_selected()
 
     def _start_add(self):
         self.adding = True
@@ -195,30 +241,66 @@ class SegmentEditor(ttk.Frame):
             return
         window = self.selections[media_id][self.selected[1]]
         duration = self.sources[media_id]["duration_seconds"]
-        position = self._snap(self._time(media_id, x))
-        if not self.free.get():
-            beat = 60.0 / self.bpm
-            position = min(position, math.floor(duration / beat) * beat)
+        try:
+            position = self._snap(media_id, self._time(media_id, x))
+        except ValueError as error:
+            messagebox.showerror("Cannot snap segment", str(error))
+            return
         position = min(duration, max(0.0, position))
-        if self.dragging == "start" and position < window["end_seconds"]:
+        if (
+            self.dragging == "start"
+            and position < window["end_seconds"]
+            and position != window["start_seconds"]
+        ):
+            if not self.drag_changed:
+                self._stop_preview()
             window["start_seconds"] = position
-        elif self.dragging == "end" and position > window["start_seconds"]:
+        elif (
+            self.dragging == "end"
+            and position > window["start_seconds"]
+            and position != window["end_seconds"]
+        ):
+            if not self.drag_changed:
+                self._stop_preview()
             window["end_seconds"] = position
         else:
             return
+        self.drag_changed = True
         self.on_changed()
         self._draw(media_id)
 
     def _release(self):
         self.dragging = None
+        if self.drag_changed:
+            self.drag_changed = False
+            self._play_selected()
+
+    def _play_selected(self):
+        if self.selected is None:
+            return
+        media_id, index = self.selected
+        self.play_button.configure(state="normal")
+        self.stop_button.configure(state="normal")
+        self.on_preview(
+            self.sources[media_id], dict(self.selections[media_id][index])
+        )
+
+    def _stop_preview(self):
+        self.on_preview(None, None)
 
     def remove_selected(self):
         if self.selected is None:
             messagebox.showinfo("Select a segment", "Click a segment to select it.")
             return
         media_id, index = self.selected
+        self._stop_preview()
         del self.selections[media_id][index]
         self.selected = None
+        self.dragging = None
+        self.drag_changed = False
+        self.play_button.configure(state="disabled")
+        self.stop_button.configure(state="disabled")
+        self.playback_status.set("Select a segment to hear it.")
         self.on_changed()
         self._draw(media_id)
 
@@ -273,7 +355,7 @@ class SegmentEditor(ttk.Frame):
         if self.selected is not None and self.selected[0] == media_id:
             window = self.selections[media_id][self.selected[1]]
             duration = window["end_seconds"] - window["start_seconds"]
-            beats = duration * self.bpm / 60.0
+            beats = duration / self._grid(media_id)[1]
             widget["detail"].configure(
                 text="Selected: {:.3f}s, {:.3f} beats ({:.3f} bars at 4 beats/bar)".format(
                     duration, beats, beats / 4

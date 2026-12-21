@@ -1,6 +1,7 @@
 """Beat-grid planning and individual sequence-review GUI."""
 
 import json
+import math
 from pathlib import Path
 import queue
 import sqlite3
@@ -17,9 +18,12 @@ from bibd_media.media_preview import audio_waveform, video_thumbnails
 from bibd_media.planning import (
     create_selected_segment_design,
     create_sequence_refinement_design,
+    selected_design_parameters,
+    supported_block_sizes,
     summarize_candidate_segments,
 )
-from bibd_media.segments import segment_duration_seconds
+from bibd_media.reaper import read_reaper_project
+from bibd_media.segments import MAX_BPM, MIN_BPM, segment_duration_seconds
 from bibd_media.tempo import detect_bpm_from_first_sources
 from bibd_media.virtual_render import VirtualSegmentRenderer
 
@@ -78,6 +82,12 @@ def _candidate_page(rows, page_index, page_size=CANDIDATE_PAGE_SIZE):
     start = page_index * page_size
     end = min(start + page_size, len(rows))
     return rows[start:end], page_count, start, end
+
+
+def _ordering_for(source_count, block_size):
+    if source_count >= 10:
+        return "fixed"
+    return "all_permutations" if block_size <= 4 else "cyclic"
 
 
 def _sequence_label(segments, source_aliases):
@@ -162,6 +172,7 @@ class MediaPlanGUI:
         self.current_progress_detail = ""
         self.pending_sources = None
         self.pending_detection = None
+        self.pending_reaper = None
         self.pending_source_directory = None
         self.pending_media_type = None
         self.editor_sources = []
@@ -175,6 +186,8 @@ class MediaPlanGUI:
         self.candidate_rows = []
         self.candidate_page_index = 0
         self.level = 1
+        self.level_parent_design_id = None
+        self.level_parent_ids = []
         self.terminal_level = False
         self.workflow_finished = False
         self.collection_finalized = False
@@ -190,7 +203,9 @@ class MediaPlanGUI:
         self.path_var = tk.StringVar()
         self.media_type_var = tk.StringVar(value="auto")
         self.bpm_var = tk.StringVar()
+        self.reaper_marker_var = tk.StringVar()
         self.ordering_var = tk.StringVar(value="fixed")
+        self.block_size_var = tk.StringVar(value="2")
         self.status_var = tk.StringVar(value="Choose a project folder.")
         self.bpm_note_var = tk.StringVar(
             value=(
@@ -204,6 +219,7 @@ class MediaPlanGUI:
         self._build_window()
         self.path_var.trace_add("write", self._update_bpm_controls)
         self.bpm_var.trace_add("write", self._update_bpm_controls)
+        self.block_size_var.trace_add("write", self._update_design_controls)
         self._update_bpm_controls()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(150, self._poll_events)
@@ -277,6 +293,17 @@ class MediaPlanGUI:
             state="disabled",
         )
         self.confirm_button.grid(row=1, column=2, padx=(8, 0), sticky="ew")
+        ttk.Label(settings, text="REAPER tempo marker").grid(
+            row=2, column=0, sticky="w", pady=(6, 0)
+        )
+        self.reaper_marker_entry = ttk.Combobox(
+            settings, textvariable=self.reaper_marker_var, state="disabled",
+            width=35,
+        )
+        self.reaper_marker_entry.grid(
+            row=2, column=1, columnspan=2, sticky="ew", pady=(6, 0)
+        )
+        self.reaper_marker_entry.bind("<<ComboboxSelected>>", self._select_reaper_marker)
 
         ttk.Label(
             inputs, textvariable=self.bpm_note_var, wraplength=1000
@@ -291,9 +318,11 @@ class MediaPlanGUI:
         self.progress.pack(fill="x", pady=(0, 7))
 
         self.segment_editor = SegmentEditor(
-            self.edit_tab, on_changed=self._segments_changed
+            self.edit_tab, on_changed=self._segments_changed,
+            on_preview=self._preview_editor_segment,
         )
         self.segment_editor.pack(fill="both", expand=True)
+        self.notebook.bind("<<NotebookTabChanged>>", self._tab_changed, add="+")
         self.confirm_segments_button = ttk.Button(
             self.edit_tab, text="Confirm selected segments",
             command=self._confirm_segments,
@@ -305,14 +334,23 @@ class MediaPlanGUI:
         )
         review_settings.pack(fill="x", pady=(0, 5))
         self.review_parameters_var = tk.StringVar(value="No segments selected.")
-        ttk.Label(
-            review_settings, textvariable=self.review_parameters_var
-        ).pack(side="left", fill="x", expand=True)
+        parameter_controls = ttk.Frame(review_settings)
+        parameter_controls.pack(fill="x")
+        ttk.Label(parameter_controls, text="Block size k (2–5)").pack(side="left")
+        self.block_size_entry = ttk.Entry(
+            parameter_controls, textvariable=self.block_size_var, width=4
+        )
+        self.block_size_entry.pack(side="left", padx=6)
+        self.block_size_entry.bind("<Return>", self._confirm_review_parameters)
         self.build_review_button = ttk.Button(
-            review_settings, text="Confirm parameters and build table",
-            command=self._build_review, state="disabled",
+            parameter_controls, text="Confirm parameters and build table",
+            command=self._confirm_review_parameters, state="disabled",
         )
         self.build_review_button.pack(side="right")
+        ttk.Label(
+            review_settings, textvariable=self.review_parameters_var,
+            wraplength=650,
+        ).pack(anchor="w", fill="x", pady=(4, 0))
 
         preview_body = ttk.Frame(self.review_tab)
         preview_body.pack(fill="x")
@@ -346,8 +384,60 @@ class MediaPlanGUI:
         )
         self._set_design_preview([("Design not created", "Confirm the selected segments.")])
 
-        self.review_split = ttk.Panedwindow(
-            self.review_tab, orient="horizontal"
+        footer = ttk.LabelFrame(
+            self.review_tab, text="Playback and review", padding=6
+        )
+        footer.pack(side="bottom", fill="x", pady=(5, 0))
+        controls = ttk.Frame(footer)
+        controls.pack(fill="x")
+        self.play_current_button = ttk.Button(
+            controls, text="Play current media", command=self._play_current,
+            state="disabled",
+        )
+        self.play_current_button.pack(side="left")
+        self.pause_button = ttk.Button(
+            controls, text="Pause / resume",
+            command=self._pause_playback, state="disabled",
+        )
+        self.pause_button.pack(side="left", padx=(5, 0))
+        self.stop_button = ttk.Button(
+            controls, text="Stop",
+            command=self._stop_playback, state="disabled",
+        )
+        self.stop_button.pack(side="left", padx=(5, 0))
+        self.good_button = ttk.Button(
+            controls, text="Good",
+            command=self._record_candidate_good, state="disabled",
+        )
+        self.good_button.pack(side="left", padx=(5, 0))
+
+        review_actions = ttk.Frame(footer)
+        review_actions.pack(fill="x", pady=(5, 0))
+        self.refine_button = ttk.Button(
+            review_actions,
+            text="Build next level from good sequences",
+            command=self._refine_from_good,
+            state="disabled",
+        )
+        self.refine_button.pack(side="left")
+        self.finish_button = ttk.Button(
+            review_actions,
+            text="Finish / exit options",
+            command=self._show_finish_options,
+            state="disabled",
+        )
+        self.finish_button.pack(side="left", padx=(5, 0))
+        self.play_final_button = ttk.Button(
+            review_actions,
+            text="Play final sequence",
+            command=self._preview_final_sequence,
+            state="disabled",
+        )
+        self.play_final_button.pack(side="left", padx=(5, 0))
+
+        self.review_split = tk.PanedWindow(
+            self.review_tab, orient="horizontal", sashwidth=7,
+            sashrelief="raised",
         )
         self.review_split.pack(fill="both", expand=True)
         reviews = ttk.LabelFrame(
@@ -356,47 +446,28 @@ class MediaPlanGUI:
         player = ttk.LabelFrame(
             self.review_split, text="In-window media preview", padding=8
         )
-        self.review_split.add(reviews, weight=3)
-        self.review_split.add(player, weight=2)
+        self.review_split.add(reviews, minsize=250)
+        self.review_split.add(player, minsize=250)
         pager = ttk.Frame(reviews)
         pager.pack(fill="x", pady=(0, 5))
+        page_buttons = ttk.Frame(pager)
+        page_buttons.pack(fill="x")
         self.previous_page_button = ttk.Button(
-            pager,
+            page_buttons,
             text="Previous",
             command=lambda: self._change_candidate_page(-1),
             state="disabled",
         )
         self.previous_page_button.pack(side="left")
-        self.page_label = ttk.Label(pager, text="No sequences")
-        self.page_label.pack(side="left", padx=8)
         self.next_page_button = ttk.Button(
-            pager,
+            page_buttons,
             text="Next",
             command=lambda: self._change_candidate_page(1),
             state="disabled",
         )
-        self.next_page_button.pack(side="left")
-        self.refine_button = ttk.Button(
-            pager,
-            text="Build next level from good sequences",
-            command=self._refine_from_good,
-            state="disabled",
-        )
-        self.refine_button.pack(side="left", padx=(8, 0))
-        self.finish_button = ttk.Button(
-            pager,
-            text="Finish / exit options",
-            command=self._show_finish_options,
-            state="disabled",
-        )
-        self.finish_button.pack(side="left", padx=(5, 0))
-        self.play_final_button = ttk.Button(
-            pager,
-            text="Play final sequence",
-            command=self._preview_final_sequence,
-            state="disabled",
-        )
-        self.play_final_button.pack(side="left", padx=(5, 0))
+        self.next_page_button.pack(side="left", padx=(5, 0))
+        self.page_label = ttk.Label(pager, text="No sequences", wraplength=200)
+        self.page_label.pack(anchor="w", fill="x", pady=(3, 0))
 
         self.player_status_label = ttk.Label(
             player,
@@ -411,31 +482,6 @@ class MediaPlanGUI:
         self.player_surface.pack(fill="both", expand=True, pady=(0, 7))
         self.player_surface.pack_propagate(False)
 
-        controls = ttk.Frame(player)
-        controls.pack(fill="x", pady=(0, 5))
-        self.play_current_button = ttk.Button(
-            controls, text="Play current media", command=self._play_current,
-            state="disabled",
-        )
-        self.play_current_button.pack(side="left")
-        self.pause_button = ttk.Button(
-            controls, text="Pause / resume",
-            command=self._pause_playback, state="disabled",
-        )
-        self.pause_button.pack(side="left", padx=(0, 5))
-        self.stop_button = ttk.Button(
-            controls, text="Stop",
-            command=self._stop_playback, state="disabled",
-        )
-        self.stop_button.pack(side="left")
-
-        results = ttk.Frame(player)
-        results.pack(fill="x")
-        self.good_button = ttk.Button(
-            results, text="Good",
-            command=self._record_candidate_good, state="disabled",
-        )
-        self.good_button.pack(side="left", fill="x", expand=True)
         table_frame = ttk.Frame(reviews)
         table_frame.pack(fill="both", expand=True)
         table_frame.rowconfigure(0, weight=1)
@@ -481,6 +527,36 @@ class MediaPlanGUI:
             return
         raw_directory = self.path_var.get().strip()
         directory = Path(raw_directory).expanduser()
+        if (
+            getattr(self, "pending_reaper", None) is not None
+            and getattr(self, "pending_source_directory", None)
+            != (str(directory.resolve()) if raw_directory else None)
+        ):
+            self.pending_reaper = None
+            self.pending_sources = None
+            self.pending_detection = None
+            self.pending_source_directory = None
+            self.pending_media_type = None
+            self.reaper_marker_var.set("")
+            self.reaper_marker_entry.configure(values=(), state="disabled")
+            self.bpm_note_var.set(
+                "Folder changed. Scan it to load its REAPER metadata."
+            )
+        reaper = getattr(self, "pending_reaper", None)
+        if reaper is not None:
+            index = self.reaper_marker_entry.current()
+            if index >= 0:
+                try:
+                    bpm = float(self.bpm_var.get().strip())
+                except ValueError:
+                    bpm = None
+                if bpm is None or not math.isclose(
+                    bpm, reaper["markers"][index]["bpm"], rel_tol=1e-12
+                ):
+                    self.reaper_marker_var.set("")
+                    self.bpm_note_var.set(
+                        "Manual BPM uses project time zero as the grid anchor."
+                    )
         can_confirm = bool(
             raw_directory and self.bpm_var.get().strip()
             and directory.is_dir()
@@ -512,6 +588,8 @@ class MediaPlanGUI:
         self.candidate_rows = []
         self.candidate_page_index = 0
         self.level = 1
+        self.level_parent_design_id = None
+        self.level_parent_ids = []
         self.terminal_level = False
         self.workflow_finished = False
         self.collection_finalized = False
@@ -540,6 +618,7 @@ class MediaPlanGUI:
         self.editor_sources = []
         self.pending_sources = None
         self.pending_detection = None
+        self.pending_reaper = None
         self.pending_source_directory = None
         self.pending_media_type = None
         self._start_worker(
@@ -580,6 +659,7 @@ class MediaPlanGUI:
             return
         self.pending_sources = None
         self.pending_detection = None
+        self.pending_reaper = None
         self.pending_source_directory = None
         self.pending_media_type = None
         self.notebook.tab(self.edit_tab, state="disabled")
@@ -587,15 +667,47 @@ class MediaPlanGUI:
         self._start_worker(self._analyze_sources, directory.resolve(), "auto", bpm, 12)
 
     def _prepare_editor(self, sources, media_type, bpm, detection):
-        self.editor_sources = sources
+        reaper = getattr(self, "pending_reaper", None)
+        marker_index = self.reaper_marker_entry.current() if reaper else -1
+        anchor = 0.0
+        if marker_index >= 0:
+            marker = reaper["markers"][marker_index]
+            if math.isclose(bpm, marker["bpm"], rel_tol=1e-12):
+                anchor = marker["position"]
+        aligned_sources = []
+        for source in sources:
+            source = dict(source)
+            alignment = (reaper or {}).get("alignments", {}).get(source["media_id"])
+            if alignment is not None:
+                rate = alignment["rate"]
+                source["snap_origin_seconds"] = (
+                    alignment["offset"] + (anchor - alignment["position"]) * rate
+                )
+                source["snap_beat_seconds"] = 60.0 * rate / bpm
+                source["grid_note"] = "REAPER item-aligned beat grid"
+            elif reaper:
+                source["grid_note"] = "Not in REAPER project: grid starts at source zero"
+            aligned_sources.append(source)
+        self.editor_sources = aligned_sources
         self.editor_detection = detection
         self.editor_bpm = bpm
         self.confirmed_selections = []
         self.media_type_var.set(media_type)
-        self.segment_editor.set_sources(sources, bpm)
+        self.segment_editor.set_sources(aligned_sources, bpm)
         self.notebook.tab(self.edit_tab, state="normal")
         self.notebook.select(self.edit_tab)
         self._start_worker(self._load_editor_previews, sources, media_type)
+
+    def _select_reaper_marker(self, _event=None):
+        index = self.reaper_marker_entry.current()
+        if self.pending_reaper is None or index < 0:
+            return
+        marker = self.pending_reaper["markers"][index]
+        self.bpm_var.set("{:.15g}".format(marker["bpm"]))
+        self.bpm_note_var.set(
+            "REAPER marker at {:.3f}s selected. Confirm the BPM to use its "
+            "constant beat grid.".format(marker["position"])
+        )
 
     def _load_editor_previews(self, sources, media_type):
         for index, source in enumerate(sources, 1):
@@ -628,6 +740,31 @@ class MediaPlanGUI:
         self.build_review_button.configure(state="disabled")
         self.review_parameters_var.set("Confirm selected segments to calculate parameters.")
 
+    def _tab_changed(self, _event=None):
+        if (
+            self.notebook.select() != str(self.edit_tab)
+            and self.vlc_surface is self.segment_editor
+        ):
+            self.segment_editor._stop_preview()
+
+    def _preview_editor_segment(self, source, segment):
+        if source is None:
+            if self.vlc_surface is self.segment_editor:
+                self._release_vlc_player()
+                self.segment_editor.playback_status.set("Preview stopped.")
+            return
+        self._play_path(
+            source["path"], self.segment_editor,
+            self.segment_editor.playback_status, "Cannot play selected segment",
+            media_options=(
+                ":no-video",
+                ":start-time={:.9f}".format(segment["start_seconds"]),
+                ":stop-time={:.9f}".format(segment["end_seconds"]),
+            ),
+            playing_message="Preview started; playback stops at the segment end.",
+            stop_previous=True,
+        )
+
     def _confirm_segments(self):
         if self.busy:
             return
@@ -639,41 +776,127 @@ class MediaPlanGUI:
             )
             return
         self.confirmed_selections = selections
-        blocks = count * (count - 1) // 2
-        mode = "all_permutations" if len(self.editor_sources) < 10 else "fixed"
-        candidates = blocks * (2 if mode == "all_permutations" else 1)
-        self.review_parameters_var.set(
-            "v={}  b={}  r={}  k=2  lambda=1; {} candidates ({})".format(
-                count, blocks, count - 1, candidates, mode
-            )
-        )
-        self.build_review_button.configure(state="normal")
+        self._update_design_controls()
         self.notebook.tab(self.review_tab, state="normal")
         self.notebook.select(self.review_tab)
 
-    def _build_review(self):
-        if self.busy or not self.confirmed_selections:
+    def _design_context(self):
+        if self.plan_id is None:
+            return "initial", len(self.confirmed_selections)
+        winners = self._winning_candidate_ids()
+        if winners:
+            return "next", len(winners)
+        if self.level == 1:
+            return "initial", len(self.confirmed_selections)
+        return "current", len(self.level_parent_ids)
+
+    def _selected_block_size(self):
+        raw = self.block_size_var.get().strip()
+        if raw not in ("2", "3", "4", "5"):
+            return None
+        block_size = int(raw)
+        context, count = self._design_context()
+        if context == "next" and count == 1:
+            return block_size
+        if context != "initial" and count == 2:
+            return block_size if block_size == 2 else None
+        return block_size if block_size in supported_block_sizes(count) else None
+
+    def _update_design_controls(self, *_args):
+        if not hasattr(self, "review_parameters_var"):
             return
+        context, count = self._design_context()
+        block_size = self._selected_block_size()
+        available = supported_block_sizes(count)
+        if context == "next" and count == 1:
+            description = "One good sequence: confirm to finish (k is unused)."
+        elif context != "initial" and count == 2:
+            description = "Two good sequences: k=2 (terminal stage, not a BIBD)."
+        elif not available:
+            description = "Confirm at least three segments."
+        else:
+            description = "{} v={}; supported k: {}.".format(
+                "Next level:" if context == "next" else "Current level:",
+                count, ", ".join(map(str, available)),
+            )
+            if block_size is not None:
+                parameters = selected_design_parameters(count, block_size)
+                mode = _ordering_for(len(self.editor_sources), block_size)
+                ordering_count = (
+                    1 if mode == "fixed"
+                    else math.factorial(block_size) if mode == "all_permutations"
+                    else block_size
+                )
+                description += " b={}, r={}, lambda={}; {} candidates ({}).".format(
+                    parameters["b"], parameters["r"], parameters["lambda"],
+                    parameters["b"] * ordering_count, mode,
+                )
+        if count and block_size is None:
+            description += " Enter a supported integer k."
+        self.review_parameters_var.set(description)
+        can_build = bool(
+            block_size is not None and count and not self.busy
+            and not self.closing and not self.workflow_finished
+            and not self.collection_finalized
+        )
+        self.build_review_button.configure(state="normal" if can_build else "disabled")
+        if hasattr(self, "refine_button"):
+            self.refine_button.configure(
+                state="normal" if can_build and context == "next" else "disabled"
+            )
+
+    def _confirm_review_parameters(self, _event=None):
+        if self._selected_block_size() is not None:
+            context, _count = self._design_context()
+            if context == "initial":
+                self._build_review()
+            elif context == "current":
+                self._rebuild_current_level()
+            else:
+                self._refine_from_good()
+        return "break"
+
+    def _build_review(self):
+        block_size = self._selected_block_size()
+        if self.busy or not self.confirmed_selections or block_size is None:
+            return
+        if self.active_rendered is not None:
+            self._clear_candidate_preview()
         self._start_worker(
             self._build_selected_plan, list(self.editor_sources),
             self.media_type_var.get(), self.editor_bpm,
-            list(self.confirmed_selections), self.editor_detection,
+            list(self.confirmed_selections), self.editor_detection, block_size,
         )
 
-    def _build_selected_plan(self, sources, media_type, bpm, selections, detection):
+    def _rebuild_current_level(self):
+        block_size = self._selected_block_size()
+        if self.busy or block_size is None or not self.level_parent_ids:
+            return
+        if self.active_rendered is not None:
+            self._clear_candidate_preview()
+        self._start_worker(
+            self._build_next_level, self.plan_id, self.level_parent_design_id,
+            list(self.level_parent_ids),
+            _ordering_for(len(self.editor_sources), block_size),
+            self.level, block_size, require_ffmpeg=False,
+        )
+
+    def _build_selected_plan(
+        self, sources, media_type, bpm, selections, detection, block_size=2
+    ):
         try:
             self._emit({"kind": "stage", "text": "Building the selected-segment BIBD"})
             catalog = Catalog(self.database)
             registered = [
                 catalog.get_media_file(source["media_id"]) for source in sources
             ]
-            mode = "all_permutations" if len(sources) < 10 else "fixed"
+            mode = _ordering_for(len(sources), block_size)
             plan = create_selected_segment_design(
                 catalog, registered, media_type, bpm, selections,
                 ordering_mode=mode,
                 detected_bpm=(detection or {}).get("bpm"),
                 detection_score=(detection or {}).get("score"),
-                proxy_path=str(self.proxy_folder),
+                proxy_path=str(self.proxy_folder), block_size=block_size,
             )
             plan_details = catalog.get_beat_grid_plan(plan["plan_id"])
             candidates, rows = _candidate_rows(catalog, plan["design_id"], plan_details)
@@ -787,24 +1010,35 @@ class MediaPlanGUI:
                 directory, media_type
             )
             media_type = sources[0]["media_type"]
+            reaper = read_reaper_project(directory, sources)
             detection = None
             if manual_bpm is None:
-                self._emit({
-                    "kind": "stage",
-                    "text": (
-                        "Estimating BPM from up to 20 files "
-                        "({} seconds each)".format(analysis_seconds)
-                    ),
-                })
-                detection = detect_bpm_from_first_sources(
-                    sources, maximum_sources=20,
-                    analysis_seconds=analysis_seconds,
-                )
+                if reaper:
+                    tempos = {marker["bpm"] for marker in reaper["markers"]}
+                    bpm = next(iter(tempos)) if len(tempos) == 1 else None
+                    detection = {
+                        "source": "reaper",
+                        "bpm": bpm if bpm is not None and MIN_BPM <= bpm <= MAX_BPM
+                        else None,
+                    }
+                else:
+                    self._emit({
+                        "kind": "stage",
+                        "text": (
+                            "Estimating BPM from up to 20 files "
+                            "({} seconds each)".format(analysis_seconds)
+                        ),
+                    })
+                    detection = detect_bpm_from_first_sources(
+                        sources, maximum_sources=20,
+                        analysis_seconds=analysis_seconds,
+                    )
             self._emit({
                 "kind": "bpm_confirmation",
                 "sources": sources,
                 "manual_bpm": manual_bpm,
                 "detection": detection,
+                "reaper": reaper,
                 "skipped": skipped,
                 "source_directory": str(Path(directory).resolve()),
                 "media_type": media_type,
@@ -816,7 +1050,8 @@ class MediaPlanGUI:
             self._emit({"kind": "error", "text": str(error)})
 
     def _build_next_level(
-        self, plan_id, parent_design_id, winner_ids, ordering_mode, level
+        self, plan_id, parent_design_id, winner_ids, ordering_mode, level,
+        block_size=2,
     ):
         try:
             self._emit({
@@ -830,6 +1065,8 @@ class MediaPlanGUI:
                 parent_design_id,
                 winner_ids,
                 ordering_mode=ordering_mode,
+                block_size=block_size,
+                proxy_path=str(self.proxy_folder),
             )
             if result["complete"]:
                 plan_details = catalog.get_beat_grid_plan(plan_id)
@@ -858,6 +1095,8 @@ class MediaPlanGUI:
                 "candidates": candidates,
                 "level": level,
                 "winner_count": result["treatment_count"],
+                "parent_design_id": parent_design_id,
+                "parent_ids": list(winner_ids),
             })
         except (
             GuiRunError, OSError, RuntimeError, ValueError, KeyError,
@@ -1017,11 +1256,39 @@ class MediaPlanGUI:
             self.progress.stop()
             self.table.state(["!disabled"])
             self.analyze_button.configure(state="normal")
+            if hasattr(self, "path_var") and (
+                not self.path_var.get().strip()
+                or str(Path(self.path_var.get().strip()).expanduser().resolve())
+                != event["source_directory"]
+            ):
+                self.status_var.set("Folder changed during scanning; scan it again.")
+                self._update_bpm_controls()
+                return
             self.pending_sources = event["sources"]
             self.pending_detection = event["detection"]
+            self.pending_reaper = event.get("reaper")
             self.pending_source_directory = event["source_directory"]
             self.pending_media_type = event["media_type"]
             detection = event["detection"]
+            reaper = self.pending_reaper
+            if hasattr(self, "reaper_marker_entry"):
+                self.reaper_marker_entry.configure(
+                    values=[
+                        "{:.15g} BPM at {:.3f}s".format(
+                            marker["bpm"], marker["position"]
+                        )
+                        for marker in (reaper or {}).get("markers", [])
+                    ],
+                    state="readonly" if reaper else "disabled",
+                )
+                self.reaper_marker_var.set("")
+                if reaper and detection and detection.get("source") == "reaper" \
+                        and detection["bpm"] is not None:
+                    index = min(
+                        range(len(reaper["markers"])),
+                        key=lambda index: abs(reaper["markers"][index]["position"]),
+                    )
+                    self.reaper_marker_entry.current(index)
             errors = [
                 "{}: {}".format(Path(attempt["path"]).name, attempt["error"])
                 for attempt in (detection or {}).get("attempts", [])
@@ -1031,7 +1298,26 @@ class MediaPlanGUI:
                 self.bpm_var.set(str(event["manual_bpm"]))
                 self.bpm_note_var.set(
                     "BPM was supplied manually. Select segments in the Edit tab."
+                    + (
+                        " REAPER item positions are used; the grid starts at "
+                        "project time zero."
+                        if reaper else ""
+                    )
                 )
+            elif detection and detection.get("source") == "reaper":
+                bpm = detection["bpm"]
+                self.bpm_var.set("" if bpm is None else "{:.15g}".format(bpm))
+                note = (
+                    "REAPER project: {} of {} sources matched. Select a tempo "
+                    "marker or enter a BPM ({}–{}) and confirm. One constant grid is "
+                    "anchored at the selected marker; tempo changes are not followed."
+                ).format(
+                    len(reaper["alignments"]), len(event["sources"]),
+                    MIN_BPM, MAX_BPM,
+                )
+                if bpm is not None:
+                    note += " The single project tempo has been selected."
+                self.bpm_note_var.set(note)
             elif detection and detection["bpm"] is not None:
                 self.bpm_var.set(str(detection["bpm"]))
                 note = (
@@ -1078,6 +1364,8 @@ class MediaPlanGUI:
             self.design_id = event["plan"]["design_id"]
             self.ordering_var.set(event["plan"]["order_mode"])
             self.level = 1
+            self.level_parent_design_id = None
+            self.level_parent_ids = []
             self.terminal_level = False
             self.workflow_finished = False
             self.collection_finalized = False
@@ -1171,7 +1459,10 @@ class MediaPlanGUI:
             self.analyze_button.configure(state="normal")
             self._update_bpm_controls()
             self.design_id = event["result"]["design_id"]
+            self.ordering_var.set(event["result"]["order_mode"])
             self.level = event["level"]
+            self.level_parent_design_id = event["parent_design_id"]
+            self.level_parent_ids = event["parent_ids"]
             self.terminal_level = event["result"]["terminal"]
             self.workflow_finished = False
             self.final_candidate_id = None
@@ -1196,11 +1487,12 @@ class MediaPlanGUI:
                     "Sequence-growth level {}".format(self.level),
                     (
                         "{} distinct good sequences from the previous level "
-                        "are now treatments. Each candidate joins two whole "
+                        "are now treatments. Each candidate joins {} whole "
                         "parent sequences; BPM {:.1f} and the beat-grid "
                         "subdivision remain unchanged.{}"
                     ).format(
                         event["winner_count"],
+                        parameters["k"],
                         event["plan_details"]["plan"]["bpm"],
                         terminal_note,
                     ),
@@ -1222,7 +1514,7 @@ class MediaPlanGUI:
                         )
                         if result["terminal"]
                         else (
-                            "The pairwise BIBD has v={} sequence treatments, "
+                            "The BIBD has v={} sequence treatments, "
                             "b={} blocks, r={} replications, k={}, and "
                             "lambda={}. It creates {} ordered candidates "
                             "and {} individual review rows. Only marked-good "
@@ -1422,9 +1714,14 @@ class MediaPlanGUI:
             self.refine_button.configure(
                 state="normal" if can_refine else "disabled"
             )
+        if hasattr(self, "block_size_var"):
+            self._update_design_controls()
 
     def _refine_from_good(self):
         if self.busy or self.workflow_finished:
+            return
+        block_size = self._selected_block_size()
+        if block_size is None:
             return
         if self.active_rendered is not None:
             self._clear_candidate_preview()
@@ -1440,8 +1737,9 @@ class MediaPlanGUI:
             self.plan_id,
             self.design_id,
             winner_ids,
-            self.ordering_var.get(),
+            _ordering_for(len(self.editor_sources), block_size),
             self.level + 1,
+            block_size,
             require_ffmpeg=False,
         )
 
@@ -1866,18 +2164,26 @@ class MediaPlanGUI:
             "Cannot play sequence",
         )
 
-    def _play_path(self, path, surface, status_var, error_title):
+    def _play_path(
+        self, path, surface, status_var, error_title, media_options=(),
+        playing_message="Playing the embedded sequence preview.",
+        stop_previous=False,
+    ):
         vlc_exception = RuntimeError
         try:
             player = self._ensure_vlc_player(surface)
+            if stop_previous:
+                player.stop()
             if self.vlc_module is not None:
                 vlc_exception = self.vlc_module.VLCException
             media = self.vlc_instance.media_new(str(path))
+            for option in media_options:
+                media.add_option(option)
             player.set_media(media)
             player.audio_set_mute(False)
             if player.play() == -1:
                 raise GuiRunError("VLC could not start this sequence preview.")
-            status_var.set("Playing the embedded sequence preview.")
+            status_var.set(playing_message)
         except (GuiRunError, OSError, RuntimeError) as error:
             status_var.set("Playback failed: {}".format(error))
             messagebox.showerror(error_title, str(error))
@@ -1921,9 +2227,10 @@ class MediaPlanGUI:
             ) from error
         self.vlc_module = vlc_module
         try:
-            self.vlc_instance = vlc_module.Instance(
-                "--no-video-title-show", "--quiet"
-            )
+            if self.vlc_instance is None:
+                self.vlc_instance = vlc_module.Instance(
+                    "--no-video-title-show", "--quiet"
+                )
             if self.vlc_instance is None:
                 raise GuiRunError(
                     "VLC could not be initialized. Install VLC Media Player."
