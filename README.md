@@ -1,22 +1,141 @@
-# bibd-media
+# Balanced Incomplete Media Block Observer (B.I.M.B.O.)
 
-A local, reproducible tool for exploring combinations and orderings of audio
-and video clips with balanced incomplete block designs (BIBDs), lazy FFmpeg
-proxies, individual good-sequence reviews, and Bradley-Terry/Elo ratings
-through the separate CLI comparison workflow.
+B.I.M.B.O. is an experimental desktop tool for sonic and visual artists.
+Select segments from recordings or video, audition sequences assembled from
+them, and mark the ones worth exploring further. The app uses a balanced
+incomplete block design (BIBD) to choose which segments appear together.
+It works locally and does not upload your media.
 
-## Status
+**Early development:** the current GUI supports segment editing and sequence
+preview, but does **not** export a finished sequence or collection. Playback
+and seeking with your own media still need testing. There is no packaged
+installer or published release yet.
 
-The project has a CLI for the full media pipeline and a user-directed
-beat-grid planning GUI. The GUI plans virtual beat-aligned segments and the
-BIBD before encoding media, then renders only the selected sequence candidate.
-It stores positive "good" decisions in SQLite; unmarked candidates are
-excluded, and the GUI does not calculate rankings automatically. The CLI
-continues to support blind A/B comparisons and Bradley-Terry/Elo rankings.
-Focused tests cover planning, persistence, BPM fallback, and lazy rendering;
-real FFmpeg rendering and GUI playback still require validation on a machine
-with FFmpeg/ffprobe and VLC Media Player installed. Install FFmpeg for media
-operations and VLC for embedded A/V playback.
+The current development version is on
+[`feature/visual-segment-editor`](https://github.com/KyleAmps/bibd-media/tree/feature/visual-segment-editor);
+the default `main` branch is an older scaffold. The instructions below are for
+the development branch. They require some familiarity with Windows
+PowerShell and installing software.
+
+## Install on Windows
+
+You need:
+
+- Windows, [Git](https://git-scm.com/downloads/win), and
+  [Python 3.12](https://www.python.org/downloads/) with Tkinter.
+- A full [FFmpeg Windows build](https://www.gyan.dev/ffmpeg/builds/) with
+  `ffmpeg`, `ffprobe`, libx264 and AAC available on your PATH.
+- [VLC Media Player](https://www.videolan.org/vlc/) installed for playback.
+
+1. Install the prerequisites. Open a **new PowerShell window** and check
+   that Python, Git and FFmpeg are available:
+
+   ```powershell
+   py -3.12 --version
+   git --version
+   ffmpeg -version
+   ffprobe -version
+   ```
+
+2. Choose a folder where you want the app, then download the current branch:
+
+   ```powershell
+   git clone --branch feature/visual-segment-editor https://github.com/KyleAmps/bibd-media.git bibd-media
+   cd .\bibd-media
+   ```
+
+3. Create an isolated Python environment and install the app:
+
+   ```powershell
+   py -3.12 -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -e .
+   ```
+
+4. Start the app from the project folder:
+
+   ```powershell
+   .\.venv\Scripts\bibd-media-gui.exe
+   ```
+
+For later sessions, open PowerShell in the project folder and repeat step 4.
+The installation above was checked with Python 3.12 on an existing Windows
+environment; installing the prerequisites themselves and a clean-machine
+end-to-end playback test have not been verified here.
+
+## Try your first project
+
+Start with three audio files of at least five seconds each, or three video
+files of at least five seconds each. Use files you have permission to work
+with. Put them in a folder **outside the repository**. Use only audio or only
+video in one project; video may contain audio.
+
+1. In **1. Plan**, browse to that folder. Enter `120` as the BPM and choose
+   **Confirm BPM and edit segments**. This example uses a manual tempo; it
+   does not need the audio to be at 120 BPM. Wait for timelines to prepare.
+2. In **2. Edit**, leave the default length at four beats. Click near the
+   beginning of each of the three timelines to select a segment. At 120 BPM,
+   four beats are two seconds. Selecting a segment starts an audio preview;
+   use **Play selected segment** or **Stop preview** as needed. Video without
+   an audio track will not produce sound here.
+3. Choose **Confirm selected segments**. In **3. Review**, leave block size
+   `k` at `2` and choose **Confirm parameters and build table**. Each row is
+   one ordered sequence, not a side-by-side comparison.
+4. Select a row and wait for its low-resolution preview to render and play.
+   Mark a sequence **Good** to keep it for refinement; unmarked sequences are
+   excluded from the next level. The divider between the table and player can
+   be dragged.
+5. After marking sequences, choose **Build next level from good sequences**
+   to explore combinations of retained sequences. **Finish / exit options**
+   offers a collection preview or exit; it does not export a final file.
+
+For more control, the app can estimate BPM from up to 20 files, or read
+tempo markers and source-item placement from a REAPER project. See the
+[detailed workflow](#detailed-workflow) for how snapping and refinement work.
+
+## Current limitations
+
+- The GUI is a development preview, not a finished production workflow.
+  Final and collection views are previews only; they do not export media.
+- The GUI records **Good** decisions; it does not perform blind pairwise
+  comparisons or rank sequences. A separate command-line workflow supports
+  those comparisons and Bradley-Terry/Elo ranking.
+- Use one media type per project. Segment durations can differ, and only the
+  supported BIBD block sizes shown in the app can be selected.
+- Beat snapping without REAPER metadata starts at source time zero; it does
+  not detect the recording's beat phase. With REAPER metadata, one selected
+  BPM is used throughout; tempo changes are not followed. REAPER effects and
+  item-speed processing are not applied to previews.
+- Encoding is lazy, so the first preview can take time. Rendering requires at
+  least 10 GB free disk and the configured free-RAM floor: 640 MB for audio,
+  1500 MB for video. These are admission checks, not guarantees of peak use.
+- Source media is read-only. Decisions and proxy files are stored locally in
+  the project directory; keep backups of anything important.
+
+## Troubleshooting
+
+- **A command is not recognised:** install the prerequisite and reopen
+  PowerShell. For FFmpeg, check that both `ffmpeg` and `ffprobe` are on PATH.
+- **The GUI launcher is missing:** make sure PowerShell is in the cloned
+  project folder and repeat the environment and app installation in step 3.
+- **Playback fails or there is no sound:** check that VLC Media Player is
+  installed, the selected source has audio, and the system audio output is
+  working. The Python VLC binding alone is not the VLC application.
+- **BPM is missing or sounds wrong:** enter a BPM manually; automatic estimates
+  can be half or double the intended tempo. A REAPER project with multiple
+  tempos requires choosing a marker or entering a BPM.
+- **A segment does not fit:** click earlier in the file, choose fewer beats,
+  or use free resizing. At least three selected segments are needed to proceed.
+- **Rendering is refused:** check the available disk and RAM, and read the
+  error shown in the app. A preview is rendered only when selected.
+- **REAPER metadata is rejected:** use only one `.rpp` in the source folder.
+  Unsupported source sections or stretch markers in the first item are
+  reported; see the [detailed workflow](#detailed-workflow).
+
+## More detail
+
+The GUI saves positive decisions locally and uses selected segments as
+treatments. The following sections describe the design and the separate CLI
+workflow.
 
 ## Factor the factorial
 
@@ -85,53 +204,16 @@ H.264 and AAC stereo; silent audio is added to silent video sources so the
 concat demuxer receives consistent streams. Audio clips are mono 16 kHz AAC.
 This keeps concatenation reproducible across mixed source formats.
 
-Designed for local Windows/Python 3.11 use, including resource-constrained
-machines. Available memory and disk are checked before rendering. Proxies are
-low-resolution; media files and generated SQLite databases are excluded from
-version control.
+Designed for local use, including resource-constrained machines. Available
+memory and disk are checked before rendering. Proxies are low-resolution.
+The ignore rules cover generated databases and specific data folders, but do
+not exclude every media file everywhere in the repository.
 
-## Install
+## Detailed workflow
 
-Install a full FFmpeg build with `ffmpeg` and `ffprobe` on PATH (including
-libx264 and AAC), plus VLC Media Player for embedded A/V playback. On Windows,
-install them from PowerShell with:
-
-```powershell
-winget install --id Gyan.FFmpeg.Shared --exact
-winget install --id VideoLAN.VLC --exact
-```
-
-After installation, restart VS Code and check `ffmpeg -version` and
-`ffprobe -version` in a new PowerShell window. Then:
-
-```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev]"
-pytest
-```
-
-The FFmpeg fixture tests create their own short synthetic media and skip only
-when FFmpeg/ffprobe is missing. The Linux CI job installs FFmpeg to run them.
-
-## Desktop GUI
-
-After installation, launch the offline Tkinter interface from PowerShell:
-
-```powershell
-.\.venv\Scripts\bibd-media-gui.exe
-```
-
-The Desktop shortcut **B.I.M.B.O.** runs
-[`scripts/start_bibd_media.ps1`](./scripts/start_bibd_media.ps1), which changes
-to the project folder, checks that the project venv/GUI launcher exists, warns
-if FFmpeg tools are missing from PATH, and launches the GUI without a console.
-The PowerShell window closes after the GUI window appears. Edit that script to
-update the startup commands; the shortcut itself does not need to change. It
-does not install or probe VLC at startup. The Python VLC binding and native
-VLC runtime are loaded only when a sequence is played, keeping startup fast
-and avoiding repeated installation checks. On Windows, FFmpeg and ffprobe
-run without opening console windows.
+The Python VLC binding is installed with the app; the native VLC runtime is
+loaded only when a sequence is played. On Windows, FFmpeg and ffprobe run
+without opening console windows.
 
 The GUI has three tabs. On **1. Plan**, enter or browse to a directory of
 project media and select **Scan folder / detect BPM**.
@@ -267,40 +349,42 @@ FFmpeg and ffprobe must be installed and available on PATH. The Python
 must also be installed for embedded audio/video playback. The GUI is local and
 does not upload media.
 
-## Typical workflow
+## Command-line workflow
 
-For a small GUI pilot, select the starting size of 7 treatments. The GUI makes
-a complete-pair BIBD with block size 2 and 21 blocks. It produces 42 candidates
-with fewer than 10 source files, or 21 candidates otherwise. It creates the
-design and one review row per candidate from
-virtual segments before rendering media. The separate CLI workflow continues
-to schedule and record blind A/B comparisons for ranking.
+For a GUI pilot with seven selected segments and `k=2`, the design has 21
+blocks. It produces 42 candidates with fewer than 10 source files, or 21
+candidates otherwise. The GUI creates one review row per candidate before
+rendering media. The separate CLI workflow schedules and records blind A/B
+comparisons for ranking; it is intended for technically experienced users.
+The commands below assume PowerShell is open in the project folder. Replace
+`DESIGN_ID` and `SESSION_ID` with the IDs printed by the app; prepare the
+referenced media folders before running the ingest examples.
 
 ```powershell
 # Initialize the local SQLite catalog.
-bibd-media init
+.\.venv\Scripts\bibd-media.exe init
 
 # Register every source in a directory (recursively); probing does not alter it.
-bibd-media ingest --media-type video .\data\raw\video
+.\.venv\Scripts\bibd-media.exe ingest --media-type video .\data\raw\video
 # Audio works the same way; FFprobe detects the container/codec.
-bibd-media ingest --media-type audio .\data\raw\audio
+.\.venv\Scripts\bibd-media.exe ingest --media-type audio .\data\raw\audio
 
 # Cut full 15-second clips from every registered source (short tails are ignored).
-bibd-media cut --media-type audio --clip-duration 15
+.\.venv\Scripts\bibd-media.exe cut --media-type audio --clip-duration 15
 
 # Build the seven-treatment audio pilot. If there are extra clips, the CLI
 # deterministically selects one per source first; pass --clip-ids-json to choose.
-bibd-media --config configs\example.yaml design --media-type audio --plane-order 2
+.\.venv\Scripts\bibd-media.exe --config configs\example.yaml design --media-type audio --plane-order 2
 
 # Report directed coverage, then create and work through a blind review session.
-bibd-media coverage <design-id>
-bibd-media compare <design-id>
+.\.venv\Scripts\bibd-media.exe coverage DESIGN_ID
+.\.venv\Scripts\bibd-media.exe compare DESIGN_ID
 
 # If interrupted, pass the printed session ID to resume pending comparisons.
-bibd-media compare --session-id <session-id> <design-id>
+.\.venv\Scripts\bibd-media.exe compare --session-id SESSION_ID DESIGN_ID
 
 # Rank reviewed candidates; Bradley-Terry is primary, Elo is secondary.
-bibd-media rank <design-id> --bootstrap-samples 200
+.\.venv\Scripts\bibd-media.exe rank DESIGN_ID --bootstrap-samples 200
 ```
 
 The YAML config is optional. `--config` must precede the subcommand. `ingest`
@@ -325,6 +409,12 @@ The response may be `a`, `b`, `tie`, or `skip`. Session state is persisted in
 SQLite. Bradley-Terry estimates use ties as half a win for each side and
 bootstrap intervals; a non-strongly-connected result graph is rejected because
 it does not have a finite identifiable MLE. Elo is secondary.
+
+For development tests, install the optional dependencies with
+`.\.venv\Scripts\python.exe -m pip install -e ".[dev]"`, then run
+`.\.venv\Scripts\python.exe -m pytest`. The FFmpeg fixture tests generate
+synthetic media and skip when FFmpeg/ffprobe is missing. GitHub Actions runs
+tests on Linux; this does not establish that Windows GUI playback works.
 
 ## CLI reference
 
