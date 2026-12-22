@@ -10,11 +10,12 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 from bibd_media.catalog import Catalog
 from bibd_media.collection_export import high_quality_work_seconds, save_sequence
 from bibd_media.config import load_config, nested
-from bibd_media.ffmpeg import missing_ffmpeg_tools, subprocess_creation_flags
+from bibd_media.ffmpeg import missing_ffmpeg_tools, probe_media, subprocess_creation_flags
 from bibd_media.memory import free_ram_mb, minimum_free_ram_mb_for_media_type
 from bibd_media.media_preview import audio_waveform, video_thumbnails
 from bibd_media.planning import (
@@ -26,6 +27,7 @@ from bibd_media.planning import (
 )
 from bibd_media.reaper import read_reaper_project
 from bibd_media.segments import MAX_BPM, MIN_BPM, segment_duration_seconds
+from bibd_media.soundtrack import mux_soundtrack
 from bibd_media.tempo import detect_bpm_from_first_sources
 from bibd_media.virtual_render import VirtualSegmentRenderer
 
@@ -35,6 +37,7 @@ try:
     from bibd_media import dialogs as messagebox
     from bibd_media.dialogs import APP_TITLE
     from bibd_media.segment_editor import SegmentEditor
+    from bibd_media.soundtrack_controls import SoundtrackControls
     from bibd_media.visual_theme import (
         BACKGROUND, FIELD, GOLD, TEXT, apply_theme, header_art, wrap_to_width,
     )
@@ -251,6 +254,10 @@ class MediaPlanGUI:
         self.initial_segment_key = ""
         self.active_candidate_id = None
         self.active_rendered = None
+        self.active_soundtrack_path = None
+        self.soundtrack_preview_dir = None
+        self.soundtrack_revision = 0
+        self.soundtrack_restart = None
         self.sequence_preview_context = None
         self.vlc_module = None
         self.vlc_instance = None
@@ -545,6 +552,10 @@ class MediaPlanGUI:
         )
         self.next_page_button.pack(side="left", padx=(5, 0))
 
+        self.soundtrack_controls = SoundtrackControls(
+            self.review_tab, self._choose_soundtrack, self._clear_soundtrack,
+            self._soundtrack_changed,
+        )
         self.review_split = tk.PanedWindow(
             self.review_tab, orient="horizontal", sashwidth=7,
             sashrelief="raised", background=BACKGROUND,
@@ -603,7 +614,7 @@ class MediaPlanGUI:
         self.table.heading("wait", text="Est. wait")
         self.table.heading("sequence", text="Sequence (initial segment numbers)")
         self.table.heading("result", text="Decision")
-        self.table.column("wait", width=90, stretch=False, anchor="center")
+        self.table.column("wait", width=110, stretch=False, anchor="center")
         self.table.column("sequence", width=260, minwidth=100)
         self.table.column("result", width=80, stretch=False, anchor="center")
         self.table.grid(row=0, column=0, sticky="nsew")
@@ -627,6 +638,7 @@ class MediaPlanGUI:
         panes = tuple(map(str, self.review_split.panes()))
         player_visible = str(self.review_player_pane) in panes
         if self.media_type_var.get() == "audio":
+            self.soundtrack_controls.pack_forget()
             if player_visible:
                 self.review_split.forget(self.review_player_pane)
             self.audio_review_status.pack(
@@ -634,6 +646,12 @@ class MediaPlanGUI:
             )
         else:
             self.audio_review_status.pack_forget()
+            if self.media_type_var.get() == "video":
+                self.soundtrack_controls.pack(
+                    before=self.review_split, fill="x", pady=(0, 5)
+                )
+            else:
+                self.soundtrack_controls.pack_forget()
             if not player_visible:
                 self.review_split.add(self.review_player_pane, minsize=250)
 
@@ -703,6 +721,86 @@ class MediaPlanGUI:
         if selected:
             self.path_var.set(selected)
 
+    def _choose_soundtrack(self):
+        if self.busy:
+            return
+        selected = filedialog.askopenfilename(
+            parent=self.root, title=APP_TITLE,
+            filetypes=[("Audio files", "*.wav *.mp3 *.m4a *.aac *.flac *.ogg *.opus *.aiff *.aif"),
+                       ("All files", "*.*")],
+        )
+        if selected:
+            self._start_worker(self._load_soundtrack, selected)
+
+    def _load_soundtrack(self, path):
+        try:
+            self._emit({"kind": "stage", "text": "Preparing reference audio waveform"})
+            metadata = probe_media(path)
+            if metadata["media_type"] != "audio":
+                raise ValueError("Choose an audio file without a video stream.")
+            waveform = audio_waveform(metadata["path"], metadata["duration_seconds"])
+            self._emit({
+                "kind": "soundtrack_ready",
+                "reference": {
+                    "path": metadata["path"],
+                    "duration": metadata["duration_seconds"],
+                    "size_bytes": metadata["size_bytes"],
+                    "modified_ns": metadata["modified_ns"],
+                },
+                "waveform": waveform,
+            })
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            self._emit({"kind": "error", "text": str(error)})
+
+    def _clear_soundtrack(self):
+        if self.busy:
+            return
+        self.soundtrack_controls.clear()
+        if self.plan_id:
+            self._schedule_wait_estimates()
+        self._soundtrack_changed()
+
+    def _soundtrack_changed(self):
+        self.soundtrack_revision += 1
+        if self.soundtrack_restart is not None:
+            self.root.after_cancel(self.soundtrack_restart)
+        self.soundtrack_restart = self.root.after(300, self._restart_soundtrack_preview)
+
+    def _restart_soundtrack_preview(self):
+        if self.soundtrack_restart is not None:
+            self.root.after_cancel(self.soundtrack_restart)
+        self.soundtrack_restart = None
+        if self.closing or not self.plan_id:
+            return
+        if self.busy:
+            self.soundtrack_restart = self.root.after(300, self._restart_soundtrack_preview)
+            return
+        context = self.sequence_preview_context
+        if context is not None:
+            if context["table"].selection():
+                self._play_selected_sequence(context["table"])
+            return
+        if not self.table.selection():
+            return
+        if self.active_rendered is not None:
+            self._clear_candidate_preview()
+        self._render_selected_candidate()
+
+    def _soundtrack_preview(self, path, soundtrack):
+        if self.soundtrack_preview_dir is None:
+            self.proxy_folder.mkdir(parents=True, exist_ok=True)
+            self.soundtrack_preview_dir = tempfile.TemporaryDirectory(
+                prefix=".soundtrack-", dir=self.proxy_folder
+            )
+        destination = Path(self.soundtrack_preview_dir.name) / (uuid.uuid4().hex + ".mp4")
+        return mux_soundtrack(
+            path, soundtrack, destination,
+            threads=nested(self.config, "render", "ffmpeg_threads", default=2),
+            minimum_free_disk_gb=nested(
+                self.config, "render", "minimum_free_disk_gb", default=10
+            ),
+        )
+
     def _reset_review(self):
         context = self.sequence_preview_context
         if context is not None:
@@ -740,6 +838,8 @@ class MediaPlanGUI:
                 "Choose a folder", "Enter or browse to an existing media folder."
             )
             return
+        self.soundtrack_controls.clear()
+        self.soundtrack_revision += 1
         self._reset_review()
         self.notebook.tab(self.edit_tab, state="disabled")
         self.editor_sources = []
@@ -1036,6 +1136,9 @@ class MediaPlanGUI:
             messagebox.showerror("FFmpeg is not available", message)
             return
         self.busy = True
+        if hasattr(self, "soundtrack_controls"):
+            self.soundtrack_controls.browse_button.configure(state="disabled")
+            self.soundtrack_controls.clear_button.configure(state="disabled")
         self.operation_started_at = time.monotonic()
         self.current_stage = "Starting operation"
         self.current_progress_detail = ""
@@ -1317,19 +1420,19 @@ class MediaPlanGUI:
             return
         if self.active_rendered is not None:
             self._clear_candidate_preview()
-        self._start_worker(
-            self._render_candidate,
-            candidate_id,
-            candidate["ordered_clip_ids"],
-            self.plan_id,
-            media_type,
-        )
+        arguments = [candidate_id, candidate["ordered_clip_ids"], self.plan_id, media_type]
+        controls = getattr(self, "soundtrack_controls", None)
+        soundtrack = controls.snapshot() if controls is not None and media_type == "video" else None
+        if soundtrack is not None:
+            arguments.extend((soundtrack, self.soundtrack_revision))
+        self._start_worker(self._render_candidate, *arguments)
         if self.busy:
             self.player_status_var.set("Rendering the selected sequence...")
             self._update_refinement_controls()
 
     def _render_candidate(
-        self, candidate_id, ordered_clip_ids, plan_id, media_type
+        self, candidate_id, ordered_clip_ids, plan_id, media_type,
+        soundtrack=None, soundtrack_revision=None,
     ):
         try:
             self._emit({
@@ -1341,13 +1444,20 @@ class MediaPlanGUI:
             path = renderer.render_candidate(
                 candidate_id, ordered_clip_ids
             )
+            playback_path = path
+            render_seconds = time.monotonic() - started
+            if soundtrack is not None:
+                self._emit({"kind": "stage", "text": "Synchronizing reference audio"})
+                playback_path = self._soundtrack_preview(path, soundtrack)
             self._emit({
                 "kind": "candidate_ready",
                 "candidate_id": candidate_id,
                 "path": path,
+                "playback_path": playback_path,
+                "soundtrack_revision": soundtrack_revision,
                 "media_type": media_type,
                 "work_seconds": renderer.last_work_seconds,
-                "render_seconds": time.monotonic() - started,
+                "render_seconds": render_seconds,
             })
         except (
             GuiRunError, OSError, RuntimeError, ValueError, KeyError,
@@ -1360,7 +1470,7 @@ class MediaPlanGUI:
         if kind in (
             "editor_ready", "bpm_confirmation", "plan_ready",
             "refinement_ready", "refinement_complete", "candidate_ready",
-            "sequence_preview_ready", "collection_saved",
+            "sequence_preview_ready", "soundtrack_ready", "collection_saved",
             "collection_export_error", "error",
         ):
             if hasattr(self, "confirm_segments_button"):
@@ -1368,6 +1478,11 @@ class MediaPlanGUI:
             if hasattr(self, "build_review_button"):
                 self.build_review_button.configure(
                     state="normal" if self.confirmed_selections else "disabled"
+                )
+            if hasattr(self, "soundtrack_controls"):
+                self.soundtrack_controls.browse_button.configure(state="normal")
+                self.soundtrack_controls.clear_button.configure(
+                    state="normal" if self.soundtrack_controls.reference else "disabled"
                 )
         if kind == "stage":
             self.current_stage = event["text"]
@@ -1529,6 +1644,21 @@ class MediaPlanGUI:
                     event["sources"], event["media_type"],
                     float(self.bpm_var.get()), detection,
                 )
+        elif kind == "soundtrack_ready":
+            self.busy = False
+            self.progress.stop()
+            self.table.state(["!disabled"])
+            self.analyze_button.configure(state="normal")
+            self._update_bpm_controls()
+            self.soundtrack_controls.set_audio(
+                event["reference"], event["waveform"], self.editor_bpm
+            )
+            self.soundtrack_controls.clear_button.configure(state="normal")
+            if self.plan_id:
+                self._schedule_wait_estimates()
+            self.status_var.set("Reference audio ready. Move the marker to align it.")
+            self._update_refinement_controls()
+            self._soundtrack_changed()
         elif kind == "plan_ready":
             self.busy = False
             self.progress.stop()
@@ -1778,8 +1908,17 @@ class MediaPlanGUI:
             self.table.state(["!disabled"])
             self.analyze_button.configure(state="normal")
             self._update_bpm_controls()
+            revision = event.get("soundtrack_revision")
+            if revision is not None and revision != self.soundtrack_revision:
+                self._discard_soundtrack_preview(event["playback_path"])
+                self._restart_soundtrack_preview()
+                return
             self.active_candidate_id = event["candidate_id"]
             self.active_rendered = event["path"]
+            playback_path = event.get("playback_path", event["path"])
+            self.active_soundtrack_path = (
+                playback_path if playback_path != event["path"] else None
+            )
             self.player_status_var.set(
                 "Sequence ready. Starting playback automatically."
             )
@@ -1802,6 +1941,14 @@ class MediaPlanGUI:
                     if context["window"].winfo_exists():
                         context["table"].state(["!disabled"])
                         context["play_button"].configure(state="normal")
+                        revision = event.get("soundtrack_revision")
+                        if revision is not None and revision != self.soundtrack_revision:
+                            self._discard_soundtrack_preview(event["path"])
+                            self._restart_soundtrack_preview()
+                            return
+                        context["soundtrack_path"] = (
+                            event["path"] if revision is not None else None
+                        )
                         context["status_var"].set(
                             "Preview ready. Starting playback."
                         )
@@ -1813,7 +1960,11 @@ class MediaPlanGUI:
                             video_output=context["video_output"],
                         )
                 except tk.TclError:
+                    if event.get("soundtrack_revision") is not None:
+                        self._discard_soundtrack_preview(event["path"])
                     self.sequence_preview_context = None
+            elif event.get("soundtrack_revision") is not None:
+                self._discard_soundtrack_preview(event["path"])
             self._update_refinement_controls()
         elif kind in ("collection_saved", "collection_export_error"):
             self.busy = False
@@ -1832,6 +1983,8 @@ class MediaPlanGUI:
                     context["save_button"],
                 ):
                     widget.configure(state="normal")
+                if context.get("include_soundtrack_control") is not None:
+                    context["include_soundtrack_control"].configure(state="normal")
                 context["play_button"].configure(
                     state="normal" if context["table"].selection() else "disabled"
                 )
@@ -2125,6 +2278,17 @@ class MediaPlanGUI:
             destination_controls, text="Save selected…", command=self._choose_collection_quality,
         )
         save_button.pack(side="left", padx=(6, 0))
+        include_soundtrack_var = tk.BooleanVar(
+            value=bool(self.media_type_var.get() == "video"
+                       and self.soundtrack_controls.snapshot())
+        )
+        include_soundtrack_control = None
+        if self.media_type_var.get() == "video" and self.soundtrack_controls.snapshot():
+            include_soundtrack_control = ttk.Checkbutton(
+                collection_window, text="Include reference audio in saved videos",
+                variable=include_soundtrack_var,
+            )
+            include_soundtrack_control.pack(anchor="w", padx=10, pady=(0, 5))
         player = ttk.LabelFrame(
             collection_window, text="Sequence playback", padding=8
         )
@@ -2183,6 +2347,9 @@ class MediaPlanGUI:
             "browse_button": browse_button,
             "save_button": save_button,
             "exporting": False,
+            "include_soundtrack_var": include_soundtrack_var,
+            "include_soundtrack_control": include_soundtrack_control,
+            "soundtrack_path": None,
         }
         collection_table.bind("<Button-1>", self._collection_table_click)
         collection_table.bind("<space>", self._collection_table_space)
@@ -2301,7 +2468,7 @@ class MediaPlanGUI:
                 "at 30 fps for video; stereo 48 kHz AAC at 256 kbps for audio. "
                 "Lower-resolution sources cannot gain detail.\n\n"
                 "Higher-quality estimate: about {} of rendering, plus unknown "
-                "copy time. This is uncalibrated and assumes 1x speed for each "
+                "audio synchronization and copy time. This is uncalibrated and assumes 1x speed for each "
                 "encoding pass; actual time may be much longer."
             ).format(len(exports), _elapsed_label(work)),
             wraplength=560, justify="left",
@@ -2324,10 +2491,21 @@ class MediaPlanGUI:
         context = self.sequence_preview_context
         if context is None or self.busy:
             return
-        self._start_worker(
-            self._export_collection, exports, high_quality,
-            self.plan_id, self.media_type_var.get(),
+        soundtrack = (
+            self.soundtrack_controls.snapshot()
+            if context["include_soundtrack_var"].get() else None
         )
+        if context["include_soundtrack_var"].get() and soundtrack is None:
+            messagebox.showerror(
+                "Reference audio unavailable",
+                "Choose a reference track on Review or deselect the export option.",
+                parent=dialog,
+            )
+            return
+        arguments = [exports, high_quality, self.plan_id, self.media_type_var.get()]
+        if soundtrack is not None:
+            arguments.append(soundtrack)
+        self._start_worker(self._export_collection, *arguments)
         if self.busy:
             context["exporting"] = True
             context["table"].state(["disabled"])
@@ -2336,35 +2514,60 @@ class MediaPlanGUI:
                 context["save_button"], context["play_button"],
             ):
                 widget.configure(state="disabled")
+            if context.get("include_soundtrack_control") is not None:
+                context["include_soundtrack_control"].configure(state="disabled")
             context["status_var"].set("Saving selected sequences...")
             dialog.destroy()
 
-    def _export_collection(self, exports, high_quality, plan_id, media_type):
+    def _export_collection(self, exports, high_quality, plan_id, media_type, soundtrack=None):
         saved = []
         minimum_disk = nested(self.config, "render", "minimum_free_disk_gb", default=10)
 
-        def save_all(renderer):
+        def save_all(renderer, scratch=None):
             for index, (candidate, destination) in enumerate(exports, start=1):
                 self._emit({
                     "kind": "stage",
                     "text": "Saving sequence {} of {}".format(index, len(exports)),
                 })
-                save_sequence(renderer, candidate, destination, minimum_disk)
+                mixed_path = None
+                try:
+                    if soundtrack is not None:
+                        mixed_path = Path(scratch) / ("mixed-" + uuid.uuid4().hex + ".mp4")
+                        def transform(source):
+                            self._emit({"kind": "stage", "text": "Synchronizing reference audio"})
+                            return mux_soundtrack(
+                                source, soundtrack, mixed_path,
+                                threads=nested(self.config, "render", "ffmpeg_threads", default=2),
+                                minimum_free_disk_gb=minimum_disk,
+                                high_quality=high_quality,
+                            )
+                        save_sequence(
+                            renderer, candidate, destination, minimum_disk,
+                            transform=transform,
+                        )
+                    else:
+                        save_sequence(renderer, candidate, destination, minimum_disk)
+                finally:
+                    if mixed_path is not None:
+                        mixed_path.unlink(missing_ok=True)
                 saved.append(str(destination))
 
         try:
-            if high_quality:
+            if high_quality or soundtrack is not None:
                 with tempfile.TemporaryDirectory(
                     prefix=".bimbo-export-", dir=exports[0][1].parent
                 ) as scratch:
-                    renderer = VirtualSegmentRenderer(
-                        Catalog(self.database), scratch, media_type,
-                        width=1920, height=1080, frame_rate=30,
-                        threads=nested(self.config, "render", "ffmpeg_threads", default=2),
-                        minimum_free_ram_mb=0, minimum_free_disk_gb=minimum_disk,
-                        progress_callback=self._renderer_progress, high_quality=True,
-                    )
-                    save_all(renderer)
+                    if high_quality:
+                        renderer = VirtualSegmentRenderer(
+                            Catalog(self.database), scratch, media_type,
+                            width=1920, height=1080, frame_rate=30,
+                            threads=nested(self.config, "render", "ffmpeg_threads", default=2),
+                            minimum_free_ram_mb=0, minimum_free_disk_gb=minimum_disk,
+                            progress_callback=self._renderer_progress, high_quality=True,
+                        )
+                    else:
+                        renderer = self._renderer(plan_id, media_type)
+                    save_all(renderer, scratch)
             else:
                 save_all(self._renderer(plan_id, media_type))
             self._emit({"kind": "collection_saved", "paths": saved})
@@ -2409,22 +2612,29 @@ class MediaPlanGUI:
                 parent=context["window"],
             )
             return
+        if context.get("soundtrack_path") is not None:
+            self._release_vlc_player()
+            self._discard_soundtrack_preview(context["soundtrack_path"])
+            context["soundtrack_path"] = None
         context["status_var"].set(
             "Rendering the selected sequence preview..."
         )
-        self._start_worker(
-            self._render_sequence_preview,
-            candidate_id,
-            candidate["ordered_clip_ids"],
-            self.plan_id,
+        arguments = [
+            candidate_id, candidate["ordered_clip_ids"], self.plan_id,
             self.media_type_var.get(),
-        )
+        ]
+        controls = getattr(self, "soundtrack_controls", None)
+        soundtrack = controls.snapshot() if controls is not None and context["video_output"] else None
+        if soundtrack is not None:
+            arguments.extend((soundtrack, self.soundtrack_revision))
+        self._start_worker(self._render_sequence_preview, *arguments)
         if self.busy:
             context["table"].state(["disabled"])
             context["play_button"].configure(state="disabled")
 
     def _render_sequence_preview(
-        self, candidate_id, ordered_clip_ids, plan_id, media_type
+        self, candidate_id, ordered_clip_ids, plan_id, media_type,
+        soundtrack=None, soundtrack_revision=None,
     ):
         try:
             self._emit({
@@ -2436,13 +2646,18 @@ class MediaPlanGUI:
             path = renderer.render_candidate(
                 candidate_id, ordered_clip_ids
             )
+            render_seconds = time.monotonic() - started
+            if soundtrack is not None:
+                self._emit({"kind": "stage", "text": "Synchronizing reference audio"})
+                path = self._soundtrack_preview(path, soundtrack)
             self._emit({
                 "kind": "sequence_preview_ready",
                 "path": path,
                 "candidate_id": candidate_id,
+                "soundtrack_revision": soundtrack_revision,
                 "media_type": media_type,
                 "work_seconds": renderer.last_work_seconds,
-                "render_seconds": time.monotonic() - started,
+                "render_seconds": render_seconds,
             })
         except (
             GuiRunError, OSError, RuntimeError, ValueError, KeyError,
@@ -2529,9 +2744,12 @@ class MediaPlanGUI:
             )[0]
         if not page_rows:
             return
+        controls = getattr(self, "soundtrack_controls", None)
+        has_soundtrack = bool(controls is not None and controls.snapshot())
         self.estimate_note_var.set(
             "Wait estimates are approximate; * assumes 1x speed. "
             "Low RAM may slow or freeze the computer."
+            + (" Audio mux time is additional." if has_soundtrack else "")
         )
         try:
             renderer = self._renderer(
@@ -2556,6 +2774,8 @@ class MediaPlanGUI:
                     row["candidate_id"], row["segments"]
                 )
                 estimate = _wait_label(work, rate)
+                if has_soundtrack:
+                    estimate = "Audio mux" if estimate == "Cached" else estimate + " + mux"
             except (OSError, RuntimeError, ValueError, KeyError) as error:
                 estimate = "Unavailable"
                 self.estimate_note_var.set(
@@ -2605,7 +2825,7 @@ class MediaPlanGUI:
             self._show_playback_error(error, error_title="Cannot play sequence")
             return
         self._play_path(
-            self.active_rendered,
+            getattr(self, "active_soundtrack_path", None) or self.active_rendered,
             self.player_surface,
             self.player_status_var,
             "Cannot play sequence",
@@ -2759,6 +2979,8 @@ class MediaPlanGUI:
                 return
             if self.vlc_surface is context["surface"]:
                 self._release_vlc_player()
+            if context.get("soundtrack_path") is not None:
+                self._discard_soundtrack_preview(context["soundtrack_path"])
             self.sequence_preview_context = None
         window.destroy()
         if context is not None and context["window"] is window and self.collection_finalized:
@@ -2806,6 +3028,10 @@ class MediaPlanGUI:
 
     def _clear_candidate_preview(self):
         self._release_vlc_player()
+        path = getattr(self, "active_soundtrack_path", None)
+        if path is not None:
+            self._discard_soundtrack_preview(path)
+            self.active_soundtrack_path = None
         self.active_candidate_id = None
         self.active_rendered = None
         for button in (
@@ -2818,8 +3044,17 @@ class MediaPlanGUI:
         )
         self._update_refinement_controls()
 
+    def _discard_soundtrack_preview(self, path):
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError as error:
+            messagebox.showerror("Could not remove temporary audio preview", str(error))
+
     def _destroy_window(self):
         self._release_vlc_player()
+        if self.soundtrack_preview_dir is not None:
+            self.soundtrack_preview_dir.cleanup()
+            self.soundtrack_preview_dir = None
         if self.vlc_instance is not None:
             self.vlc_instance.release()
             self.vlc_instance = None

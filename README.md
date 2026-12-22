@@ -96,6 +96,28 @@ The application starts maximized, with standard window controls available.
 
 Open **4. Details** for the plan overview, BIBD and ordering information.
 
+### Reviewing video with reference audio
+
+On **Review**, choose an optional audio file under **Reference audio**.
+Click or drag on its waveform, use the slider, or enter seconds and press
+**Set** to place the marker. Each selected video starts at its beginning,
+while the audio starts at the marker. Moving the marker restarts the selected
+video; switching rows and iterating retain the marker. The audio is paired
+afresh with each longer video sequence, not concatenated with its segments.
+After the reference audio ends, it is silent.
+
+**Snap to BPM** uses the confirmed project BPM. Turn it off for free
+positioning; place the marker on a beat and choose **Set beat at marker**
+to anchor the snap grid there. This does not detect beat phase or retime
+video edits. Original video audio is muted by default; uncheck **Mute video
+audio** to mix it with the reference (mixing may clip).
+
+Collection previews use the reference audio. In the collection window,
+**Include reference audio in saved videos** is selected by default; uncheck
+it to save the video's original audio instead. Both export qualities support
+the reference audio. Synchronization adds time beyond the displayed estimates.
+Without a reference track, review and exports work as before.
+
 For more control, the app can estimate BPM from up to 20 files, or read
 tempo markers and source-item placement from a REAPER project. BPM detection
 is under construction and is not typically accurate; verify or enter the BPM.

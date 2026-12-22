@@ -23,7 +23,7 @@ def high_quality_work_seconds(catalog, candidates):
     )
 
 
-def save_sequence(renderer, candidate, destination, minimum_free_disk_gb):
+def save_sequence(renderer, candidate, destination, minimum_free_disk_gb, transform=None):
     destination = Path(destination)
     assert_render_resources(
         destination.parent, minimum_ram_mb=0,
@@ -32,6 +32,8 @@ def save_sequence(renderer, candidate, destination, minimum_free_disk_gb):
     source = renderer.render_candidate(
         candidate["candidate_id"], candidate["ordered_clip_ids"]
     )
+    if transform is not None:
+        source = transform(source)
     assert_render_resources(
         destination.parent, minimum_ram_mb=0,
         minimum_disk_gb=minimum_free_disk_gb,

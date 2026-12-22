@@ -197,6 +197,57 @@ def synthetic_audio(tmp_path):
 
 
 @requires_ffmpeg
+@pytest.mark.parametrize("position", [0.75, 1.0])
+def test_soundtrack_mux_pads_end_with_silence(
+    synthetic_video, synthetic_audio, tmp_path, position,
+):
+    import struct
+    from bibd_media.soundtrack import mux_soundtrack
+
+    stat = synthetic_audio.stat()
+    options = {
+        "path": str(synthetic_audio), "size_bytes": stat.st_size,
+        "modified_ns": stat.st_mtime_ns, "duration": 1.0,
+        "position": position, "mute_video_audio": True,
+    }
+    output = mux_soundtrack(
+        synthetic_video, options, tmp_path / "with-audio.mp4",
+        minimum_free_disk_gb=0,
+    )
+    metadata = probe_media(output)
+    assert metadata["media_type"] == "video"
+    assert metadata["duration_seconds"] >= 0.9
+    samples = b"".join(iter_pcm_chunks(output, sample_rate=16000))
+    values = [abs(value[0]) for value in struct.iter_unpack("<h", samples)]
+    assert max(values[-4000:]) < 100
+    if position == 0.75:
+        assert max(values[:3000]) > 200
+    else:
+        assert max(values) < 100
+
+
+@requires_ffmpeg
+def test_soundtrack_mux_can_mix_video_audio(
+    synthetic_video, synthetic_audio, tmp_path,
+):
+    import struct
+    from bibd_media.soundtrack import mux_soundtrack
+
+    stat = synthetic_audio.stat()
+    options = {
+        "path": str(synthetic_audio), "size_bytes": stat.st_size,
+        "modified_ns": stat.st_mtime_ns, "duration": 1.0,
+        "position": 1.0, "mute_video_audio": False,
+    }
+    output = mux_soundtrack(
+        synthetic_video, options, tmp_path / "mixed.mp4",
+        minimum_free_disk_gb=0,
+    )
+    samples = b"".join(iter_pcm_chunks(output, sample_rate=16000))
+    assert max(abs(value[0]) for value in struct.iter_unpack("<h", samples)) > 200
+
+
+@requires_ffmpeg
 def test_probe_streams_frames_and_audio_in_bounded_chunks(synthetic_video):
     metadata = probe_media(synthetic_video)
     frames = list(iter_rgb_frames(synthetic_video, 16, 12))
@@ -433,3 +484,148 @@ def test_clip_rejects_thread_limit_violation_and_source_overwrite(tmp_path):
         create_clip(source, tmp_path / "out.mp4", 0, 1, "video", threads=3)
     with pytest.raises(ValueError, match="must not overwrite"):
         create_clip(source, source, 0, 1, "video")
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("high_quality", [False, True])
+def test_video_review_and_collection_reference_audio(
+    synthetic_video, synthetic_audio, tmp_path, monkeypatch, high_quality,
+):
+    import struct
+    import time
+    import tkinter as tk
+
+    import bibd_media.gui as gui_module
+    from bibd_media.catalog import Catalog
+    from bibd_media.gui import MediaPlanGUI
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk display is unavailable")
+    try:
+        gui = MediaPlanGUI(root)
+        gui.database = tmp_path / "catalog.sqlite"
+        gui.proxy_folder = tmp_path / "proxies"
+        gui.config["render"]["minimum_free_disk_gb"] = 0
+        catalog = Catalog(gui.database)
+        metadata = probe_media(synthetic_video)
+        media_id = catalog.add_media_file(
+            synthetic_video, "video", metadata["duration_seconds"],
+            metadata["size_bytes"], metadata["modified_ns"],
+            width=metadata["width"], height=metadata["height"],
+            sample_rate=metadata["sample_rate"], channels=metadata["channels"],
+        )
+        gui.plan_id = catalog.create_beat_grid_plan(
+            "video", 120, 4, 1, 0.5, 0,
+            [{"media_id": media_id, "available_segments": 2, "selected_ordinals": [0, 1]}],
+            [
+                {"segment_id": "a", "media_id": media_id, "ordinal": 0,
+                 "start_seconds": 0, "duration_seconds": 0.5},
+                {"segment_id": "b", "media_id": media_id, "ordinal": 1,
+                 "start_seconds": 0.5, "duration_seconds": 0.5},
+            ],
+        )
+        gui.editor_bpm = 120
+        gui.media_type_var.set("video")
+        gui.candidates = {
+            "first": {"candidate_id": "first", "ordered_clip_ids": ["a", "b"]},
+            "second": {"candidate_id": "second", "ordered_clip_ids": ["b", "a"]},
+        }
+        gui.candidate_rows = [
+            {"candidate_id": "first", "label": "1; 2", "outcome": None},
+            {"candidate_id": "second", "label": "2; 1", "outcome": None},
+        ]
+        gui.rows = {row["candidate_id"]: row for row in gui.candidate_rows}
+        gui._populate_candidate_page()
+        reference = probe_media(synthetic_audio)
+        gui.soundtrack_controls.set_audio({
+            "path": reference["path"], "duration": reference["duration_seconds"],
+            "size_bytes": reference["size_bytes"], "modified_ns": reference["modified_ns"],
+        }, [], 120)
+        gui.soundtrack_controls.snap.set(False)
+        played = []
+        monkeypatch.setattr(gui, "_play_current", lambda: played.append(gui.active_soundtrack_path))
+        dialogs = []
+        monkeypatch.setattr(gui_module.messagebox, "showinfo",
+                            lambda heading, text, **kwargs: dialogs.append((heading, text)))
+        monkeypatch.setattr(gui_module.messagebox, "showerror",
+                            lambda heading, text, **kwargs: pytest.fail("{}: {}".format(heading, text)))
+
+        def wait_until_idle():
+            deadline = time.monotonic() + 90
+            while gui.busy and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.02)
+            assert not gui.busy
+
+        gui.table.selection_set("first")
+        gui._candidate_selected()
+        assert gui.busy
+        gui.soundtrack_controls.set_position(0.75)
+        wait_until_idle()
+        assert len(played) == 1
+        assert gui.soundtrack_controls.position == pytest.approx(0.75)
+        samples = b"".join(iter_pcm_chunks(played[-1], sample_rate=16000))
+        values = [abs(value[0]) for value in struct.iter_unpack("<h", samples)]
+        assert max(values[:3000]) > 200
+        assert max(values[-4000:]) < 100
+
+        previous_preview = Path(played[-1])
+        gui.soundtrack_controls.set_position(0.5)
+        deadline = time.monotonic() + 30
+        while len(played) < 2 and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.02)
+        assert len(played) == 2
+        assert not previous_preview.exists()
+        gui.table.selection_set("second")
+        gui._candidate_selected()
+        wait_until_idle()
+        assert gui.soundtrack_controls.position == pytest.approx(0.5)
+        assert len(played) == 3
+
+        gui._open_sequence_preview("Collection", "Choose sequences.", [
+            {"candidate_id": "first", "label": "1 - 2"},
+            {"candidate_id": "second", "label": "2 - 1"},
+        ])
+        context = gui.sequence_preview_context
+        assert context["include_soundtrack_var"].get()
+        gui._toggle_collection_save("first")
+        context["destination_var"].set(str(tmp_path))
+        gui._choose_collection_quality()
+        root.update()
+        dialog = next(child for child in context["window"].winfo_children()
+                      if isinstance(child, tk.Toplevel))
+        buttons = dialog.winfo_children()[0].winfo_children()[1].winfo_children()
+        choice = "Render higher quality" if high_quality else "Save previews"
+        next(button for button in buttons if button["text"] == choice).invoke()
+        wait_until_idle()
+        assert dialogs[-1][0] == "Collection saved"
+        output = tmp_path / "sequence-001.mp4"
+        assert probe_media(output)["duration_seconds"] >= 0.9
+        samples = b"".join(iter_pcm_chunks(output, sample_rate=16000))
+        values = [abs(value[0]) for value in struct.iter_unpack("<h", samples)]
+        assert max(values[-4000:]) < 100
+        if not high_quality:
+            destination = tmp_path / "without"
+            destination.mkdir()
+            context["destination_var"].set(str(destination))
+            context["include_soundtrack_var"].set(False)
+            gui._choose_collection_quality()
+            root.update()
+            dialog = next(child for child in context["window"].winfo_children()
+                          if isinstance(child, tk.Toplevel))
+            buttons = dialog.winfo_children()[0].winfo_children()[1].winfo_children()
+            next(button for button in buttons if button["text"] == "Save previews").invoke()
+            wait_until_idle()
+            samples = b"".join(iter_pcm_chunks(destination / "sequence-001.mp4", sample_rate=16000))
+            values = [abs(value[0]) for value in struct.iter_unpack("<h", samples)]
+            assert max(values[-4000:]) > 200
+        gui._close_sequence_preview(context["window"])
+        gui._destroy_window()
+    finally:
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass

@@ -129,6 +129,30 @@ class FakeWindow:
         return True
 
 
+def test_soundtrack_restart_waits_for_busy_operation():
+    gui = MediaPlanGUI.__new__(MediaPlanGUI)
+    calls = []
+    gui.root = SimpleNamespace(
+        after_cancel=lambda token: calls.append(("cancel", token)),
+        after=lambda delay, callback: calls.append(("after", delay)) or "next",
+    )
+    gui.soundtrack_restart = "pending"
+    gui.closing = False
+    gui.plan_id = "plan"
+    gui.busy = True
+    gui._restart_soundtrack_preview()
+    assert gui.soundtrack_restart == "next"
+    assert calls == [("cancel", "pending"), ("after", 300)]
+
+    gui.busy = False
+    gui.sequence_preview_context = None
+    gui.table = FakeTable(["candidate"])
+    gui.active_rendered = None
+    gui._render_selected_candidate = lambda: calls.append(("render",))
+    gui._restart_soundtrack_preview()
+    assert calls[-2:] == [("cancel", "next"), ("render",)]
+
+
 @pytest.mark.parametrize("method", ["showerror", "showinfo", "askyesno"])
 def test_native_dialogs_use_app_title_and_preserve_context(monkeypatch, method):
     from bibd_media import dialogs
@@ -187,6 +211,8 @@ def test_review_controls_remain_visible_and_usable_when_resizing(monkeypatch):
         gui.notebook.tab(gui.review_tab, state="normal")
         gui.notebook.select(gui.review_tab)
         gui.page_label.configure(text="Page 12 of 123 — sequences 1101–1200 of 12300")
+        gui.media_type_var.set("video")
+        gui.soundtrack_controls.set_audio({"path": "track.wav", "duration": 10}, [], 120)
         root.update()
 
         buttons = [
@@ -226,6 +252,13 @@ def test_review_controls_remain_visible_and_usable_when_resizing(monkeypatch):
                 assert button.winfo_width() >= font.measure(button["text"]) + 18
 
         assert_buttons_visible()
+        assert gui.soundtrack_controls.canvas.winfo_ismapped()
+        assert gui.soundtrack_controls.canvas.winfo_width() > 0
+        assert gui.table.winfo_height() > 0
+        assert gui.player_surface.winfo_height() > 0
+        settings = gui.soundtrack_controls.editor.winfo_children()[0]
+        for control in settings.winfo_children():
+            assert control.winfo_width() >= control.winfo_reqwidth()
         assert all(button.master is gui.review_controls for button in buttons)
         assert gui.block_size_entry.master is gui.build_review_button.master
         assert gui.block_size_entry.winfo_rootx() < gui.build_review_button.winfo_rootx()
@@ -1548,6 +1581,8 @@ def test_manual_bpm_confirmation_probes_sources_without_detection(
 def test_detection_restarts_review_even_when_bpm_is_already_entered(tmp_path):
     gui = MediaPlanGUI.__new__(MediaPlanGUI)
     gui.busy = False
+    gui.soundtrack_controls = SimpleNamespace(clear=lambda: None)
+    gui.soundtrack_revision = 0
     gui.path_var = FakeVariable()
     gui.path_var.set(str(tmp_path))
     gui.bpm_var = FakeVariable()
@@ -1744,7 +1779,8 @@ def test_replanning_replaces_review_with_a_new_first_level(
         root.destroy()
 
 
-def test_gui_builds_three_treatment_refinement(tmp_path, monkeypatch):
+@pytest.mark.parametrize("media_type", ["audio", "video"])
+def test_gui_builds_three_treatment_refinement(tmp_path, monkeypatch, media_type):
     import time
     import tkinter as tk
 
@@ -1761,15 +1797,15 @@ def test_gui_builds_three_treatment_refinement(tmp_path, monkeypatch):
         gui.database = tmp_path / "catalog.sqlite"
         gui.proxy_folder = tmp_path / "proxies"
         catalog = Catalog(gui.database)
-        source = tmp_path / "source.wav"
+        source = tmp_path / ("source.wav" if media_type == "audio" else "source.mp4")
         source.write_bytes(b"synthetic")
         stat = source.stat()
         media_id = catalog.add_media_file(
-            source, "audio", 40, stat.st_size, stat.st_mtime_ns
+            source, media_type, 40, stat.st_size, stat.st_mtime_ns
         )
         gui.editor_sources = [{"media_id": media_id}]
         gui.editor_bpm = 120
-        gui.media_type_var.set("audio")
+        gui.media_type_var.set(media_type)
         gui.confirmed_selections = [
             {"media_id": media_id, "start_seconds": index, "end_seconds": index + 0.5}
             for index in range(7)
@@ -1788,6 +1824,12 @@ def test_gui_builds_three_treatment_refinement(tmp_path, monkeypatch):
         gui._build_review()
         wait_until_ready()
         assert len(gui.candidate_rows) == 42
+        if media_type == "video":
+            gui.soundtrack_controls.set_audio({"path": "track.wav", "duration": 10}, [], 120)
+            gui.soundtrack_controls.snap.set(False)
+            gui.soundtrack_controls.set_position(1.37)
+        else:
+            assert not gui.soundtrack_controls.winfo_manager()
         initial_segments = catalog.get_beat_grid_plan(gui.plan_id)["segments"]
         key = _initial_segment_key({"segments": initial_segments})
         assert key in gui.design_preview.get("1.0", "end")
@@ -1802,6 +1844,8 @@ def test_gui_builds_three_treatment_refinement(tmp_path, monkeypatch):
         wait_until_ready()
 
         assert gui.level == 2
+        if media_type == "video":
+            assert gui.soundtrack_controls.position == pytest.approx(1.37)
         assert len(gui.candidate_rows) == 168
         assert catalog.get_design(gui.design_id)["k"] == 4
         assert "joins 4 whole" in gui.design_preview.get("1.0", "end")
@@ -1821,6 +1865,8 @@ def test_gui_builds_three_treatment_refinement(tmp_path, monkeypatch):
         gui.refine_button.invoke()
         wait_until_ready()
         assert gui.level == 3
+        if media_type == "video":
+            assert gui.soundtrack_controls.position == pytest.approx(1.37)
         assert catalog.get_design(gui.design_id)["k"] == 3
         assert len(gui.candidate_rows) == 42
         assert key in gui.design_preview.get("1.0", "end")
