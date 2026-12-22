@@ -12,11 +12,9 @@ no third-party artwork is included.
 experimental sequence export. Playback and exports with your own media still
 need testing. There is no packaged installer or published release yet.
 
-The current development version is on
-[`feature/collection-export`](https://github.com/KyleAmps/bibd-media/tree/feature/collection-export);
-the default `main` branch is an older scaffold. The instructions below are for
-the development branch. They require some familiarity with Windows
-PowerShell and installing software.
+The current development version is on the default `main` branch. The
+instructions below require some familiarity with Windows PowerShell and
+installing software.
 
 ## Install on Windows
 
@@ -38,10 +36,10 @@ You need:
    ffprobe -version
    ```
 
-2. Choose a folder where you want the app, then download the current branch:
+2. Choose a folder where you want the app, then download the project:
 
    ```powershell
-   git clone --branch feature/collection-export https://github.com/KyleAmps/bibd-media.git bibd-media
+   git clone https://github.com/KyleAmps/bibd-media.git bibd-media
    cd .\bibd-media
    ```
 
